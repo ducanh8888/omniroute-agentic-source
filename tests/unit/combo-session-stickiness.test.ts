@@ -466,3 +466,20 @@ test("peekStickyConnectionId: reflects the current binding without mutating it",
   // Peeking again must not clear or otherwise mutate the binding.
   assert.equal(peekStickyConnectionId(hash), "conn-peek");
 });
+
+test("accountless targets (connectionId null) stay sticky by combo step", async () => {
+  const { stickyKeyForTarget } = mod;
+  const devinSwe = { ...makeTarget("x"), connectionId: null, stepId: "step-swe" };
+  const devinOpus = { ...makeTarget("y"), connectionId: null, stepId: "step-opus" };
+  const codex = makeTarget("codex-acct");
+  const messages = [{ role: "user", content: "accountless sticky task" }];
+  const hash = deriveMessageHash(messages)!;
+  clearStickyBinding(hash);
+
+  recordStickyBinding(hash, stickyKeyForTarget(devinOpus)!);
+  const result = await applySessionStickiness([codex, devinSwe, devinOpus], messages);
+  assert.equal(result.stuck, true);
+  assert.equal(result.targets[0], devinOpus, "the bound Devin step leads, not codex or the other Devin step");
+  assert.equal(stickyKeyForTarget(codex), "codex-acct", "account-backed targets keep their connection key");
+  clearStickyBinding(hash);
+});

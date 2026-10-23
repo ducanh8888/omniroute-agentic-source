@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { createDecipheriv, createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { homedir, platform, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { ZCODE_MODELS } from "../config/providers/registry/zcode/index.ts";
 import { BaseExecutor, type ExecuteInput, type ExecutorExecuteResult, type ProviderCredentials } from "./base.ts";
@@ -8,18 +8,31 @@ import { ZcodeAppServerClient, type ZcodeClientLike } from "./zcodeProtocol.ts";
 import { buildErrorBody, errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
 
 const ZCODE_URL = "zcode://app-server/stdio";
-const DEFAULT_PROVIDER_ID = "builtin:zai-coding-plan";
-const DEFAULT_TURN_TIMEOUT_MS = 120_000;
-const DEFAULT_POLL_INTERVAL_MS = 250;
-const TERMINAL_STATUSES = new Set(["completed", "idle", "paused", "error"]);
-const ZCODE_MODEL_ALLOWLIST = new Set(ZCODE_MODELS.map((model) => model.id));
-const DEFAULT_ZCODE_MODEL = ZCODE_MODELS[0]?.id || "glm-5.2";
+const DEFAULT_PROVIDER_ID = "account:zai-start-plan";
+const DEFAULT_TURN_TIMEOUT_MS = 180_000;
+const DEFAULT_POLL_INTERVAL_MS = 400;
+const TERMINAL_STATUSES = new Set(["completed", "idle"]);
+const CREDENTIAL_PREFIX = "enc:v1:";
 
 type JsonRecord = Record<string, unknown>;
 type OpenAIMsg = { role?: string; content?: unknown };
 
-type ZcodeCommand = { command: string; args: string[] };
-type ZcodeModelResolution = { ok: true; model: string } | { ok: false; error: string };
+/**
+ * Router-side model ids (e.g. glm-5.3-flash) are the lowercase API ids; the
+ * app-server provider registry keys models by display id (GLM-5.3-Flash).
+ */
+function toProtocolModelId(modelId: string): string {
+  return modelId
+    .split("-")
+    .map((part, index) => {
+      if (/^\d/.test(part)) return part;
+      if (index === 0 && part.toLowerCase() === "glm") return "GLM";
+      return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+    })
+    .join("-");
+}
+
+const ZCODE_MODEL_ALLOWLIST = new Map(ZCODE_MODELS.map((model) => [model.id, toProtocolModelId(model.id)]));
 
 export interface ZcodeExecutorOptions {
   command?: string;
@@ -33,8 +46,11 @@ export interface ZcodeExecutorOptions {
   clientFactory?: () => ZcodeClientLike;
 }
 
+type ZcodeCommand = { command: string; args: string[] };
+type ZcodeModelResolution = { ok: true; model: string; protocolModel: string } | { ok: false; error: string };
+
 function asRecord(value: unknown): JsonRecord {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
 }
 
 function textFromContent(content: unknown): string {
@@ -67,20 +83,24 @@ export function buildZcodePrompt(messages: OpenAIMsg[]): string {
 
 export function resolveZcodeModel(model: unknown): ZcodeModelResolution {
   const requested = typeof model === "string" ? model.trim() : "";
-  if (!requested) return { ok: true, model: DEFAULT_ZCODE_MODEL };
+  if (!requested) {
+    const [id, protocolModel] = [...ZCODE_MODEL_ALLOWLIST.entries()][0] ?? ["glm-5.3-flash", "GLM-5.3-Flash"];
+    return { ok: true, model: id, protocolModel };
+  }
   if (requested.startsWith("-")) {
-    return { ok: false, error: `Invalid ZCode model \"${requested}\": model must not start with \"-\".` };
+    return { ok: false, error: `Invalid ZCode model "${requested}": model must not start with "-".` };
   }
   const normalized = requested.startsWith("zcode/")
     ? requested.slice("zcode/".length)
     : requested;
-  if (!ZCODE_MODEL_ALLOWLIST.has(normalized)) {
+  const protocolModel = ZCODE_MODEL_ALLOWLIST.get(normalized);
+  if (!protocolModel) {
     return {
       ok: false,
-      error: `Unknown ZCode model \"${requested}\". Supported models: ${[...ZCODE_MODEL_ALLOWLIST].join(", ")}.`,
+      error: `Unknown ZCode model "${requested}". Supported models: ${[...ZCODE_MODEL_ALLOWLIST.keys()].join(", ")}.`,
     };
   }
-  return { ok: true, model: normalized };
+  return { ok: true, model: normalized, protocolModel };
 }
 
 function parseArgs(raw: string | undefined): string[] {
@@ -100,6 +120,143 @@ function defaultCommand(): ZcodeCommand {
     return { command: serverNode, args: [serverEntry] };
   }
   return { command: process.env.ZCODE_BIN || "zcode", args: parseArgs(process.env.ZCODE_ARGS) };
+}
+
+function zcodeDataBase(env: NodeJS.ProcessEnv): string {
+  const fromEnv = env.ZCODE_DATA_BASE_DIR?.trim();
+  return fromEnv || join(homedir(), ".zcode");
+}
+
+function resolveCredentialSecret(env: NodeJS.ProcessEnv): string {
+  const fromEnv = env.ZCODE_CREDENTIAL_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  let username = "unknown";
+  try {
+    username = userInfo().username;
+  } catch {
+    // Fall through to the platform default.
+  }
+  return `zcode-credential-fallback:${platform()}:${homedir()}:${username}`;
+}
+
+/** Decrypt one `enc:v1:<iv>.<tag>.<ciphertext>` value (AES-256-GCM, key = sha256(secret)). */
+export function decryptZcodeCredentialValue(value: string, secret: string): string {
+  if (!value.startsWith(CREDENTIAL_PREFIX)) return value;
+  const [ivPart, tagPart, dataPart] = value.slice(CREDENTIAL_PREFIX.length).split(".");
+  if (!ivPart || !tagPart || !dataPart) throw new Error("Invalid ZCode credential ciphertext format");
+  const key = createHash("sha256").update(secret).digest();
+  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(ivPart, "base64url"));
+  decipher.setAuthTag(Buffer.from(tagPart, "base64url"));
+  return Buffer.concat([decipher.update(Buffer.from(dataPart, "base64url")), decipher.final()]).toString("utf8");
+}
+
+/**
+ * The ZCode OAuth session JWT (`zcodejwttoken`) is what the coding-plan
+ * gateway accepts as Authorization/x-api-key. It lives in the local ZCode
+ * credential store, encrypted at rest; OmniRoute only reads it in memory.
+ */
+export function readZcodeSessionJwt(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const path = join(zcodeDataBase(env), "v2", "credentials.json");
+  try {
+    const parsed = asRecord(JSON.parse(readFileSync(path, "utf8")));
+    const raw = parsed["zcodejwttoken"];
+    if (typeof raw !== "string" || !raw) return undefined;
+    const jwt = decryptZcodeCredentialValue(raw, resolveCredentialSecret(env)).trim();
+    return jwt || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The app-server validates a pushed account config against the built-in
+ * manifest revision string it computed for itself. That string hashes a
+ * canonical re-serialization whose ordering depends on the running JS engine,
+ * so it cannot be recomputed from the manifest on disk — the app-server itself
+ * publishes it in its startup log (`zcode_protocol.provider_registry.ready` →
+ * `context.accountRevision`). Read it back from the log of the instance we
+ * spawned, correlated by the storage attemptId it reported over the protocol.
+ */
+export function readZcodeBuiltinRevisionFromLogs(options: {
+  dataBase: string;
+  attemptId?: string;
+  startedAtMs: number;
+}): string | undefined {
+  const logDir = join(options.dataBase, "cli", "log");
+  let files: string[];
+  try {
+    files = readdirSync(logDir)
+      .filter((name) => /^zcode-.*\.jsonl$/.test(name))
+      .map((name) => join(logDir, name))
+      .filter((path) => {
+        try {
+          return statSync(path).mtimeMs >= options.startedAtMs - 300_000;
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return undefined;
+  }
+
+  let best: { revision: string; offset: number; file: string; tsMs: number } | undefined;
+  for (const file of files) {
+    let content: string;
+    try {
+      content = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    let attemptOffset = -1;
+    const readyCandidates: { revision: string; offset: number; tsMs: number }[] = [];
+    let offset = 0;
+    for (const line of content.split("\n")) {
+      const lineOffset = offset;
+      offset += line.length + 1;
+      if (!line.trim()) continue;
+      if (options.attemptId && attemptOffset < 0 && line.includes(`"attemptId":"${options.attemptId}"`)) {
+        attemptOffset = lineOffset;
+      }
+      if (!line.includes("provider_registry.ready")) continue;
+      try {
+        const parsed = JSON.parse(line) as JsonRecord;
+        if (parsed.event !== "zcode_protocol.provider_registry.ready") continue;
+        const context = asRecord(parsed.context);
+        const revision = extractBuiltinRevisionFromAccountRevision(context.accountRevision);
+        if (!revision) continue;
+        const tsMs = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+        readyCandidates.push({ revision, offset: lineOffset, tsMs: Number.isFinite(tsMs) ? tsMs : 0 });
+      } catch {
+        // Ignore malformed lines.
+      }
+    }
+    let candidate:
+      | { revision: string; offset: number; tsMs: number }
+      | undefined;
+    if (attemptOffset >= 0) {
+      candidate = readyCandidates.find((item) => item.offset > attemptOffset);
+    }
+    if (!candidate) {
+      const fresh = readyCandidates.filter((item) => item.tsMs >= options.startedAtMs - 30_000);
+      candidate = fresh[fresh.length - 1];
+    }
+    if (candidate && (!best || candidate.tsMs >= best.tsMs)) {
+      best = { ...candidate, file };
+    }
+  }
+  return best?.revision;
+}
+
+function extractBuiltinRevisionFromAccountRevision(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.startsWith("account:")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value.slice("account:".length));
+    if (!Array.isArray(parsed)) return undefined;
+    const revision = parsed[0];
+    return typeof revision === "string" && revision.startsWith("zcode-builtin:") ? revision : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractSessionId(value: unknown): string | undefined {
@@ -156,7 +313,7 @@ function extractErrorMessage(value: unknown): string {
 }
 
 function makeWorkspace(cwd: string): JsonRecord {
-  return { workspacePath: cwd, workspaceIdentity: cwd };
+  return { workspacePath: cwd, workspaceKey: cwd };
 }
 
 function abortError(): Error {
@@ -264,10 +421,10 @@ export class ZcodeExecutor extends BaseExecutor {
     const body = asRecord(input.body);
     const messages = Array.isArray(body.messages) ? body.messages as OpenAIMsg[] : [];
     const prompt = buildZcodePrompt(messages);
-    input.log?.info?.("ZCODE", `local app-server turn started model=${resolution.model}`);
+    input.log?.info?.("ZCODE", `local app-server turn started model=${resolution.protocolModel}`);
 
     try {
-      const content = await this.runTurn(resolution.model, prompt, input.signal, input.log);
+      const content = await this.runTurn(resolution.protocolModel, prompt, input.signal, input.log);
       const response = input.stream
         ? sseResponse(resolution.model, content)
         : completionResponse(resolution.model, prompt, content);
@@ -275,7 +432,7 @@ export class ZcodeExecutor extends BaseExecutor {
         response,
         url: ZCODE_URL,
         headers: {},
-        transformedBody: { model: resolution.model, promptLength: prompt.length, buffered: true },
+        transformedBody: { model: resolution.protocolModel, promptLength: prompt.length, buffered: true },
         transport: "local-zcode-app-server",
       };
     } catch (error) {
@@ -285,7 +442,41 @@ export class ZcodeExecutor extends BaseExecutor {
     }
   }
 
-  private createClient(): ZcodeClientLike {
+  private providerId(): string {
+    return this.options.providerId || process.env.ZCODE_PROVIDER_ID || DEFAULT_PROVIDER_ID;
+  }
+
+  private thoughtLevel(): string {
+    return process.env.ZCODE_THOUGHT_LEVEL?.trim() || "low";
+  }
+
+  private handleServerRequest(method: string, params: JsonRecord, log: ExecuteInput["log"]): unknown {
+    switch (method) {
+      case "session/requestRuntimePreferences":
+        return {
+          nativeSearchEnhancementsEnabled: false,
+          subagentRuntimeConfigEnabled: false,
+          memoryEnabled: false,
+          askUserQuestionAutoResolutionEnabled: true,
+          modelContextBudgetStrategy: "preflight-v1",
+        };
+      case "interaction/requestProviderRuntimeHeaders": {
+        const jwt = readZcodeSessionJwt();
+        if (!jwt) {
+          log?.warn?.("ZCODE", "ZCode credentials unavailable for provider runtime headers");
+          return { headersApplied: false, errorMessage: "zcode credentials unavailable" };
+        }
+        return { headersApplied: true, requestAuth: { apiKey: jwt } };
+      }
+      case "interaction/requestPermission":
+        return { behavior: "allow" };
+      default:
+        log?.debug?.("ZCODE", `unhandled app-server request ${method}`);
+        return {};
+    }
+  }
+
+  private createClient(log: ExecuteInput["log"]): ZcodeClientLike {
     if (this.options.clientFactory) return this.options.clientFactory();
     const command = this.options.command || process.env.ZCODE_SERVER_NODE || defaultCommand().command;
     const args = this.options.args || (process.env.ZCODE_SERVER_NODE
@@ -297,72 +488,93 @@ export class ZcodeExecutor extends BaseExecutor {
       cwd: this.options.cwd || process.env.ZCODE_CWD || process.cwd(),
       startupTimeoutMs: this.options.startupTimeoutMs ?? Number(process.env.ZCODE_STARTUP_TIMEOUT_MS || 10_000),
       requestTimeoutMs: this.options.requestTimeoutMs ?? Number(process.env.ZCODE_RPC_TIMEOUT_MS || 30_000),
+      onServerRequest: (method, params) => this.handleServerRequest(method, params, log),
     });
   }
 
   private async runTurn(
-    model: string,
+    protocolModel: string,
     prompt: string,
     signal: AbortSignal | null | undefined,
     log: ExecuteInput["log"]
   ): Promise<string> {
-    const client = this.createClient();
+    const client = this.createClient(log);
     const cwd = resolve(this.options.cwd || process.env.ZCODE_CWD || process.cwd());
     const workspace = makeWorkspace(cwd);
-    const providerId = this.options.providerId || process.env.ZCODE_PROVIDER_ID || DEFAULT_PROVIDER_ID;
+    const providerId = this.providerId();
     const turnTimeoutMs = this.options.turnTimeoutMs ?? Number(process.env.ZCODE_TURN_TIMEOUT_MS || DEFAULT_TURN_TIMEOUT_MS);
     const pollIntervalMs = this.options.pollIntervalMs ?? Number(process.env.ZCODE_POLL_INTERVAL_MS || DEFAULT_POLL_INTERVAL_MS);
     let sessionId: string | undefined;
 
     try {
+      const startedAtMs = Date.now();
       await raceAbort(client.start(), signal);
-      const initialized = asRecord(await raceAbort(client.call("zcode-agent", "initialize", [workspace]), signal));
-      if (initialized.available !== true) {
-        throw new Error(extractErrorMessage(initialized));
+
+      let builtinRevision = process.env.ZCODE_BUILTIN_REVISION?.trim() || undefined;
+      if (!builtinRevision) {
+        for (let attempt = 0; attempt < 5 && !builtinRevision; attempt += 1) {
+          const logRevision = readZcodeBuiltinRevisionFromLogs({
+            dataBase: zcodeDataBase(process.env),
+            attemptId: client.startupAttemptId,
+            startedAtMs,
+          });
+          if (logRevision) {
+            builtinRevision = logRevision;
+            break;
+          }
+          await delay(400, signal);
+        }
+      }
+      if (!builtinRevision) {
+        throw new Error("ZCode app-server built-in revision was not found in its startup logs");
+      }
+      const configResult = asRecord(await raceAbort(client.call("provider/updateAccountConfig", {
+        revision: `omniroute-${Date.now()}`,
+        basedOnZCodeBuiltinRevision: builtinRevision,
+        providers: { [providerId]: { access: { type: "zhipu-account", entitled: true } } },
+        states: { [providerId]: { availability: "available", entitled: true, current: true } },
+      }), signal));
+      if (configResult.status !== "received" && configResult.status !== "unchanged") {
+        throw new Error(`ZCode account config rejected: ${JSON.stringify(configResult).slice(0, 200)}`);
       }
 
-      const created = await raceAbort(client.call("zcode-agent", "createSession", [{
-        ...workspace,
-        sessionTraceId: randomUUID(),
+      const created = await raceAbort(client.call("session/create", {
+        workspace,
         mode: "build",
-        persistence: "persistent",
-      }]), signal);
+        persistence: "immediate",
+        model: { providerId, modelId: protocolModel, options: { reasoningLevel: this.thoughtLevel() } },
+      }), signal);
       sessionId = extractSessionId(created);
-      if (!sessionId) throw new Error("ZCode createSession returned no sessionId");
+      if (!sessionId) throw new Error("ZCode session/create returned no sessionId");
 
-      await raceAbort(client.call("zcode-agent", "setModel", [{
-        ...workspace,
+      // The turn-time model resolution re-reads the session selection; without
+      // an explicit setModel the reasoning level chosen at create time is lost
+      // and the first request fails with "Reasoning level is required".
+      await raceAbort(client.call("session/setModel", {
         sessionId,
-        model: { providerId, modelId: model },
-      }]), signal);
+        model: { providerId, modelId: protocolModel, options: { reasoningLevel: this.thoughtLevel() } },
+      }), signal);
 
-      let state: unknown = await raceAbort(client.call("zcode-agent", "sendPrompt", [{
-        ...workspace,
+      await raceAbort(client.call("session/send", {
         sessionId,
         inputId: randomUUID(),
         content: prompt,
-      }]), signal);
-      const deadline = Date.now() + Math.max(1, turnTimeoutMs);
+      }), signal);
 
+      const deadline = Date.now() + Math.max(1, turnTimeoutMs);
       while (Date.now() <= deadline) {
         if (signal?.aborted) throw abortError();
+        await delay(Math.max(0, pollIntervalMs), signal);
+        const state = await raceAbort(client.call("session/read", { sessionId }), signal);
         const text = extractAssistantText(state);
         const status = extractStatus(state);
         if (text && (status === undefined || TERMINAL_STATUSES.has(status))) return text;
         if (status === "error") throw new Error(extractErrorMessage(state));
-        await delay(Math.max(0, pollIntervalMs), signal);
-        state = await raceAbort(client.call("zcode-agent", "readSession", [{
-          ...workspace,
-          sessionId,
-          messageLimit: 200,
-        }]), signal);
       }
-      const finalText = extractAssistantText(state);
-      if (finalText) return finalText;
       throw new Error("ZCode turn timed out before an assistant response was available");
     } finally {
       if (sessionId && !signal?.aborted) {
-        await client.call("zcode-agent", "closeSession", [{ ...workspace, sessionId }]).catch(() => undefined);
+        await client.call("session/close", { sessionId }).catch(() => undefined);
       }
       await client.close().catch((error) => log?.debug?.("ZCODE", `app-server close failed: ${sanitizeErrorMessage(error)}`));
     }

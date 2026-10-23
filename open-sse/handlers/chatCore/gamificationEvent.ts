@@ -15,6 +15,8 @@ export async function emitRequestGamificationEvent(args: {
   provider: string | null | undefined;
 }): Promise<void> {
   if (!args.apiKeyId) return;
+  // Fork: the per-request XP award + anti-cheat z-score scans xp_audit_log synchronously.
+  if (process.env.OMNIROUTE_DISABLE_GAMIFICATION === "1") return;
   try {
     const { emitGamificationEvent } = await import("@/lib/gamification/events");
     emitGamificationEvent({

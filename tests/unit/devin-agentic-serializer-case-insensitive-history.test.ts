@@ -56,15 +56,13 @@ describe("devin-agentic serializer — case-insensitive historical tool_use (#12
     assert.match(prompt.text, /name: bash/);
   });
 
-  it("still rejects a genuinely undeclared tool", () => {
-    assert.throws(
-      () =>
-        serializeAnthropicForDevin({
-          model: "glm-5-2",
-          tools,
-          messages: historyMessages("not-a-tool"),
-        }),
-      /undeclared tool/
-    );
+  it("renders history for a tool no longer declared instead of failing the turn", () => {
+    const prompt = serializeAnthropicForDevin({
+      model: "glm-5-2",
+      tools,
+      messages: historyMessages("not-a-tool"),
+    });
+    assert.match(prompt.text, /name: not-a-tool \(no longer available\)/);
+    assert.ok(!prompt.tools.some((tool) => tool.name === "not-a-tool"));
   });
 });

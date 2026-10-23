@@ -48,7 +48,7 @@ import { fetchCodexQuota } from "../codexQuotaFetcher.ts";
 import { emit } from "../../../src/lib/events/eventBus";
 import { notifyWebhookEvent } from "../../../src/lib/webhookDispatcher";
 import { getSessionConnection } from "../sessionManager.ts";
-import { recordStickyBinding } from "./sessionStickiness.ts";
+import { recordStickyBinding, stickyKeyForTarget } from "./sessionStickiness.ts";
 import { recordStickyWeightedSuccess } from "./rrState.ts";
 import { resolveReasoningBufferedMaxTokens, toPositiveInteger } from "../reasoningTokenBuffer.ts";
 import { parseModel } from "../model.ts";
@@ -259,6 +259,21 @@ export async function executeTargetAttempt(opts: {
     // Copy-on-write, not a deep clone (#7847 — 9.53 MiB at 3 targets). Writes here are
     // top-level scalars. Invariant: tests/unit/combo-attempt-body-isolation-7847.test.ts.
     let attemptBody = { ...(deps.body as Record<string, unknown>) } as typeof deps.body;
+
+    // Fork: a combo step may pin the reasoning effort for its target. Responses-API bodies carry
+    // it under `reasoning.effort`, chat-completions bodies under `reasoning_effort`.
+    if (target.reasoningEffort) {
+      const pinned = attemptBody as Record<string, unknown>;
+      if (Array.isArray(pinned.input) || typeof pinned.input === "string") {
+        const prev =
+          pinned.reasoning && typeof pinned.reasoning === "object"
+            ? (pinned.reasoning as Record<string, unknown>)
+            : {};
+        pinned.reasoning = { ...prev, effort: target.reasoningEffort };
+      } else {
+        pinned.reasoning_effort = target.reasoningEffort;
+      }
+    }
 
     // Proactive Context Compression for fallbacks (Zero-Latency optimization)
     if (
@@ -657,8 +672,9 @@ export async function executeTargetAttempt(opts: {
           }
         }
       }
-      if (deps.sticky.messageHash && target.connectionId)
-        recordStickyBinding(deps.sticky.messageHash, target.connectionId); // LKGP (#919):
+      const stickyKey = stickyKeyForTarget(target);
+      if (deps.sticky.messageHash && stickyKey)
+        recordStickyBinding(deps.sticky.messageHash, stickyKey); // LKGP (#919):
       if (provider) {
         const connId = effectiveConnectionId || undefined;
         recordLkgpPin({

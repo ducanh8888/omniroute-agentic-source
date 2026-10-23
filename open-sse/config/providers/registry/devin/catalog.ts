@@ -71,6 +71,7 @@ function gptModels(id: string, name: string): RegistryModel[] {
  */
 export const DEVIN_MODEL_CATALOG: RegistryModel[] = [
   ...effortModels("claude-fable-5-1", "Claude Fable 5.1", 128_000, 1_000_000),
+  ...fastEffortModels("claude-opus-5-5", "Claude Opus 5.5", 128_000, 1_000_000),
   ...fastEffortModels("claude-opus-5", "Claude Opus 5", 128_000, 1_000_000),
   ...fastEffortModels("claude-opus-4-8", "Claude Opus 4.8", 128_000, 1_000_000),
   ...effortModels("claude-sonnet-5", "Claude Sonnet 5", 128_000, 1_000_000),
@@ -107,6 +108,9 @@ export const DEVIN_MODEL_CATALOG: RegistryModel[] = [
   model("swe-1-7-medium", "SWE-1.7 Medium", 128_000, 262_000),
   model("swe-1-7-lightning", "SWE-1.7 Lightning Max", 96_000, 202_752),
   model("swe-1-7-lightning-medium", "SWE-1.7 Lightning Medium", 96_000, 202_752),
+  model("swe-2-high", "SWE-2 High", 128_000, 262_000),
+  model("swe-2-medium", "SWE-2 Medium", 128_000, 262_000),
+  model("swe-2-max", "SWE-2 Max", 128_000, 262_000),
   model("adaptive", "Adaptive"),
 
   ...effortModels("grok-4-6", "Grok 4.6", 100_000, 500_000, [

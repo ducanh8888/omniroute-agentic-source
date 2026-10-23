@@ -359,6 +359,18 @@ function evict(): void {
 }
 
 /** Record (or refresh) a sticky binding after a successful request. */
+/**
+ * Binding key for a target. Targets without an account (e.g. devin-cli-agentic, connectionId
+ * null) used to record nothing, so their sessions re-drew every turn and drifted onto
+ * account-backed targets for good. Fall back to the combo step so they stay put too.
+ */
+export function stickyKeyForTarget(target: {
+  connectionId?: string | null;
+  stepId?: string | null;
+}): string | null {
+  return target.connectionId || (target.stepId ? `step:${target.stepId}` : null);
+}
+
 export function recordStickyBinding(
   messageHash: string,
   connectionId: string,
@@ -501,7 +513,7 @@ export async function applySessionStickiness(
     const { connectionId } = existing;
 
     // Find the target that matches the sticky connection
-    const stickyIdx = orderedTargets.findIndex((t) => t.connectionId === connectionId);
+    const stickyIdx = orderedTargets.findIndex((t) => stickyKeyForTarget(t) === connectionId);
     if (stickyIdx === -1) {
       // Connection gone from pool — clear binding, fall through
       clearStickyBinding(messageHash);
@@ -513,6 +525,15 @@ export async function applySessionStickiness(
     // accounts report healthy 5h/weekly utilization, so headroom alone never
     // catches them).
     const stickyTarget = orderedTargets[stickyIdx];
+    if (connectionId.startsWith("step:")) {
+      // No account behind this binding: nothing to gate on headroom/health.
+      existing.lastUsedAt = Date.now();
+      return {
+        targets: [stickyTarget, ...orderedTargets.filter((_, i) => i !== stickyIdx)],
+        messageHash,
+        stuck: true,
+      };
+    }
     const [sat, connHealth, quotaExhausted] = await Promise.all([
       resolveSaturation(connectionId, stickyTarget.provider),
       resolveConnectionHealth(connectionId, stickyTarget.provider),

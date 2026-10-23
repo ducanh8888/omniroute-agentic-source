@@ -221,6 +221,8 @@ export type ResolvedComboTarget = {
   weight: number;
   label: string | null;
   prompt?: string | null;
+  /** Fork: reasoning effort pinned on this combo step; applied to the attempt body at dispatch. */
+  reasoningEffort?: string;
   failoverBeforeRetry?: unknown;
   fallbackOnlyOnQuotaExhaustion?: boolean;
   trafficType?: "production" | "shadow";

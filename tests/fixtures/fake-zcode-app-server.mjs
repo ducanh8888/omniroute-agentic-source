@@ -1,167 +1,134 @@
-const HEADER_SIZE = 13;
-let input = Buffer.alloc(0);
-let handshaken = false;
-let sessionId = "fake-zcode-session";
+// Fake ZCode app-server (ZCode Protocol v1): newline-delimited JSON-RPC.
+// Client requests: {id, method, params}; responses: {id, result} | {id, error}.
+// The server also emits notifications and asks its host for runtime state.
+let buffer = "";
+const sessionId = "fake-zcode-session";
+let serverSeq = 0;
+let readCount = 0;
 let selectedModel = null;
+const pendingServerRequests = new Map();
 
-function vql(value) {
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid vql value");
-  const bytes = [];
-  let remaining = value;
-  do {
-    let next = remaining % 128;
-    remaining = Math.floor(remaining / 128);
-    if (remaining > 0) next |= 0x80;
-    bytes.push(next);
-  } while (remaining > 0);
-  return Buffer.from(bytes);
+function write(message) {
+  const line = `${JSON.stringify(message)}\n`;
+  // Deliver each message in two chunks to exercise fragmented reads.
+  const split = Math.max(1, Math.floor(line.length / 2));
+  process.stdout.write(line.slice(0, split));
+  setTimeout(() => process.stdout.write(line.slice(split)), 1);
 }
 
-function encode(value) {
-  if (value === undefined) return Buffer.from([0]);
-  if (typeof value === "string") {
-    const bytes = Buffer.from(value, "utf8");
-    return Buffer.concat([Buffer.from([1]), vql(bytes.length), bytes]);
-  }
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    const bytes = Buffer.from(value);
-    return Buffer.concat([Buffer.from([2]), vql(bytes.length), bytes]);
-  }
-  if (Array.isArray(value)) {
-    return Buffer.concat([Buffer.from([4]), vql(value.length), ...value.map(encode)]);
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return Buffer.concat([Buffer.from([6]), vql(value)]);
-  }
-  const bytes = Buffer.from(JSON.stringify(value), "utf8");
-  return Buffer.concat([Buffer.from([5]), vql(bytes.length), bytes]);
+function askServer(method, params) {
+  const id = `server-${++serverSeq}`;
+  return new Promise((resolve) => {
+    pendingServerRequests.set(id, resolve);
+    write({ id, method, params });
+  });
 }
 
-function readVql(data, state) {
-  let value = 0;
-  let multiplier = 1;
-  for (let i = 0; i < 8; i += 1) {
-    if (state.offset >= data.length) throw new Error("truncated vql");
-    const next = data[state.offset++];
-    value += (next & 0x7f) * multiplier;
-    if ((next & 0x80) === 0) return value;
-    multiplier *= 128;
-  }
-  throw new Error("invalid vql");
-}
-
-function decode(data, state) {
-  const type = data[state.offset++];
-  if (type === 0) return undefined;
-  if (type === 1 || type === 2) {
-    const length = readVql(data, state);
-    const end = state.offset + length;
-    if (end > data.length) throw new Error("truncated bytes");
-    const bytes = data.subarray(state.offset, end);
-    state.offset = end;
-    return type === 1 ? bytes.toString("utf8") : bytes;
-  }
-  if (type === 4) {
-    const length = readVql(data, state);
-    return Array.from({ length }, () => decode(data, state));
-  }
-  if (type === 5) {
-    const length = readVql(data, state);
-    const end = state.offset + length;
-    const value = JSON.parse(data.subarray(state.offset, end).toString("utf8"));
-    state.offset = end;
-    return value;
-  }
-  if (type === 6) return readVql(data, state);
-  throw new Error(`unknown type ${type}`);
-}
-
-function frame(body) {
-  const result = Buffer.alloc(HEADER_SIZE + body.length);
-  result.writeUInt8(1, 0);
-  result.writeUInt32BE(0, 1);
-  result.writeUInt32BE(0, 5);
-  result.writeUInt32BE(body.length, 9);
-  body.copy(result, HEADER_SIZE);
-  return result;
-}
-
-function send(header, payload) {
-  const packet = frame(Buffer.concat([encode(header), encode(payload)]));
-  process.stdout.write(packet.subarray(0, 5));
-  setTimeout(() => process.stdout.write(packet.subarray(5)), 1);
-}
-
-function response(id, payload) {
-  send([201, id], payload);
-}
-
-function handleFrame(body) {
-  const state = { offset: 0 };
-  const header = decode(body, state);
-  const args = decode(body, state);
-  const id = Array.isArray(header) ? header[1] : undefined;
-  const method = Array.isArray(header) ? header[3] : undefined;
-  const request = Array.isArray(args) && args[0] && typeof args[0] === "object" ? args[0] : {};
-
-  switch (method) {
-    case "initialize":
-      response(id, { available: true, protocolName: "ZCode Protocol", protocolVersion: 1, transportKind: "stdio" });
-      break;
-    case "createSession":
-      sessionId = "fake-zcode-session";
-      response(id, { session: { sessionId, status: "idle", workspace: { workspacePath: request.workspacePath } }, messages: [] });
-      break;
-    case "setModel":
-      selectedModel = request.model;
-      response(id, { ok: true, model: selectedModel });
-      break;
-    case "sendPrompt":
-      response(id, { session: { sessionId, status: "running" }, accepted: true });
-      break;
-    case "readSession":
-      response(id, {
-        session: { sessionId, status: "completed", model: selectedModel },
-        messages: [
-          { info: { messageId: "fake-user-message", role: "user" }, parts: [{ type: "text", text: request.content || "prompt" }] },
-          { info: { messageId: "fake-assistant-message", role: "assistant" }, parts: [{ type: "text", text: "fake zcode response" }] },
-        ],
+async function handleMessage(message) {
+  const id = message.id;
+  if (serverResponsePending(id, message)) return;
+  const params = message.params && typeof message.params === "object" ? message.params : {};
+  switch (message.method) {
+    case "runtime/capabilities":
+      write({ id, result: { independentPlanState: true } });
+      return;
+    case "provider/updateAccountConfig":
+      write({
+        id,
+        result: {
+          receivedRevision: params.revision,
+          providerCount: Object.keys(params.providers || {}).length,
+          status: "received",
+        },
       });
-      break;
-    case "closeSession":
-      response(id, { ok: true });
-      break;
+      return;
+    case "session/create": {
+      const preferences = await askServer("session/requestRuntimePreferences", {
+        sessionId,
+        scope: "runtime-materialization",
+      });
+      selectedModel = params.model;
+      write({
+        id,
+        result: {
+          session: { sessionId, status: "idle", model: params.model, workspace: params.workspace },
+          messages: [],
+          runtimePreferences: preferences,
+        },
+      });
+      return;
+    }
+    case "session/send":
+      write({ id, result: { accepted: true, sessionId, stateRevision: 2 } });
+      return;
+    case "session/read": {
+      readCount += 1;
+      if (readCount === 1) {
+        write({ id, result: { session: { sessionId, status: "running" }, messages: [] } });
+        return;
+      }
+      const headers = await askServer("interaction/requestProviderRuntimeHeaders", {
+        providerId: selectedModel?.providerId,
+        modelSelection: selectedModel,
+      });
+      const jwt = headers?.requestAuth?.apiKey || "";
+      write({
+        id,
+        result: {
+          session: { sessionId, status: "completed", model: selectedModel },
+          messages: [
+            { info: { role: "user" }, parts: [{ type: "text", text: "prompt" }] },
+            {
+              info: { role: "assistant" },
+              parts: [
+                {
+                  type: "text",
+                  text: `fake zcode response headers=${headers?.headersApplied === true} jwt=${jwt}`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      return;
+    }
+    case "session/close":
+      write({ id, result: { closed: true } });
+      return;
     default:
-      response(id, { ok: true });
-      break;
+      write({ id, result: { ok: true } });
   }
 }
 
-function consumeFrames() {
-  while (input.length >= HEADER_SIZE) {
-    const length = input.readUInt32BE(9);
-    const total = HEADER_SIZE + length;
-    if (input.length < total) return;
-    const body = input.subarray(HEADER_SIZE, total);
-    input = input.subarray(total);
-    handleFrame(body);
-  }
+function serverResponsePending(id, message) {
+  if (id === undefined || id === null) return false;
+  const key = String(id);
+  const resolve = pendingServerRequests.get(key);
+  if (!resolve) return false;
+  pendingServerRequests.delete(key);
+  resolve(message.result ?? message.error);
+  return true;
 }
 
-process.stdout.write(`${JSON.stringify({ type: "zcode-hello", version: "fixture", platform: "test", arch: "test", pid: process.pid })}\n`);
+process.stdout.write(
+  `${JSON.stringify({ method: "startup/storageState", params: { schemaVersion: 1, attemptId: "fixture", sequence: 1, databaseId: "fixture", databaseKind: "session", phase: "ready", elapsedMs: 1 } })}\n`
+);
 
 process.stdin.on("data", (chunk) => {
-  input = Buffer.concat([input, chunk]);
-  if (!handshaken) {
-    const newline = input.indexOf(0x0a);
-    if (newline < 0) return;
-    const ack = JSON.parse(input.subarray(0, newline).toString("utf8"));
-    if (ack.type !== "zcode-hello-ack") throw new Error("missing ZCode hello ack");
-    input = input.subarray(newline + 1);
-    handshaken = true;
-    send([200], undefined);
+  buffer += chunk.toString("utf8");
+  let newline = buffer.indexOf("\n");
+  while (newline >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line) {
+      try {
+        void handleMessage(JSON.parse(line));
+      } catch {
+        // Ignore malformed fixture input.
+      }
+    }
+    newline = buffer.indexOf("\n");
   }
-  consumeFrames();
 });
 
 process.stdin.on("end", () => process.exit(0));

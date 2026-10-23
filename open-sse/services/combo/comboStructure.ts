@@ -155,6 +155,9 @@ function normalizeRuntimeStep(
     ...(step.kind === "model" && step.fallbackOnlyOnQuotaExhaustion
       ? { fallbackOnlyOnQuotaExhaustion: true }
       : {}),
+    ...(step.kind === "model" && step.reasoningEffort
+      ? { reasoningEffort: step.reasoningEffort }
+      : {}),
   } satisfies ResolvedComboTarget;
 }
 

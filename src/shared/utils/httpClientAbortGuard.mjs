@@ -206,6 +206,28 @@ export function isUpstreamNetworkError(err) {
 }
 
 /**
+ * A stream-lifecycle error OmniRoute's own streaming pipeline already accounted
+ * for (#16347): the empty-Claude flush (`empty_response`) or any stream error
+ * whose pending-request entry was cleared at emit time — the request layer has
+ * already surfaced the failure (502 event, combo failover), so a stray copy
+ * delivered to nobody is a bookkeeping leftover, not a fault. Literal checks to
+ * keep this file build-free; keep in sync with `PENDING_REQUEST_CLEARED_MARKER`
+ * in `open-sse/utils/stream.ts`.
+ *
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isHandledStreamLifecycleError(err) {
+  if (err === "empty_response") return true;
+  if (!err || typeof err !== "object") return false;
+  const e = /** @type {Error & { code?: string; __omniroutePendingRequestCleared?: boolean }} */ (
+    err
+  );
+  if (e.__omniroutePendingRequestCleared === true) return true;
+  return e.code === "empty_response";
+}
+
+/**
  * Decide whether a process-level uncaughtException/unhandledRejection should be
  * swallowed (benign client-abort, or a recoverable upstream timeout that a
  * retry path already handles — #12861) or allowed to surface (genuine bug).
@@ -222,7 +244,8 @@ export function shouldSwallowUncaught(err, origin) {
     !isClientAbortError(err) &&
     !isRecoverableUpstreamTimeoutError(err) &&
     !isIntentionalComboAbort(err) &&
-    !isUpstreamNetworkError(err)
+    !isUpstreamNetworkError(err) &&
+    !isHandledStreamLifecycleError(err)
   ) {
     return false;
   }

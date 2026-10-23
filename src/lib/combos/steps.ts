@@ -25,6 +25,7 @@ export interface ComboModelStep {
   label?: string;
   prompt?: string | null;
   tags?: string[];
+  reasoningEffort?: string;
   fallbackOnlyOnQuotaExhaustion?: boolean;
 }
 
@@ -319,6 +320,12 @@ export function normalizeComboStep(
   const label = toTrimmedString(value.label);
   const prompt = toTrimmedString(value.prompt);
   const fallbackOnlyOnQuotaExhaustion = value.fallbackOnlyOnQuotaExhaustion === true;
+  const reasoningEffortRaw = toTrimmedString(value.reasoningEffort)?.toLowerCase();
+  const reasoningEffort =
+    reasoningEffortRaw &&
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(reasoningEffortRaw)
+      ? reasoningEffortRaw
+      : undefined;
 
   if (value.kind === "combo-ref") {
     const comboRefName = toTrimmedString(value.comboName);
@@ -442,6 +449,7 @@ export function normalizeComboStep(
     ...(prompt ? { prompt } : {}),
     ...(tags && tags.length > 0 ? { tags } : {}),
     ...(allowedConnectionIds && allowedConnectionIds.length > 0 ? { allowedConnectionIds } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fallbackOnlyOnQuotaExhaustion ? { fallbackOnlyOnQuotaExhaustion: true } : {}),
   };
 }

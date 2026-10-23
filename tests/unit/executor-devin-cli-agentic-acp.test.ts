@@ -292,9 +292,12 @@ test("DevinCliAgenticExecutor returns Anthropic tool_use JSON and sends ACP fram
     assert.deepEqual(initialize.params.clientCapabilities, {});
     const prompt = frames.find((frame: { method?: string }) => frame.method === "session/prompt");
     const promptText = prompt.params.prompt[0].text;
-    assert.match(promptText, /Devin Summarizer Bridge/);
-    assert.match(promptText, /execution trace/i);
-    assert.match(promptText, /client workspace is \/workspace/i);
+    assert.match(promptText, /Devin Tool-Calling Bridge/);
+    assert.match(promptText, /live session/i);
+    // The output contract must come after the conversation body, where the model reads it last.
+    assert.ok(promptText.lastIndexOf("[Your Output Now]") > promptText.indexOf("Read src/index.ts"));
+    assert.match(promptText, /client's paths as they appear/i);
+    assert.match(promptText, /`finish` tool/);
     assert.match(promptText, /Read src\/index\.ts/);
     assert.deepEqual(JSON.parse(fs.readFileSync(argsFile, "utf8")), [
       "acp",

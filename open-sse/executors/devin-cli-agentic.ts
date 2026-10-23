@@ -12,8 +12,18 @@ import {
   buildClaudeToolUseResponse,
 } from "./devin-agentic/anthropicResponse.ts";
 import { serializeAnthropicForDevin } from "./devin-agentic/serializer.ts";
-import { extractBareSummaryEnvelope, parseDevinToolRequest } from "./devin-agentic/toolParser.ts";
-import { asRecord, DevinAgenticBridgeError, estimateTokens } from "./devin-agentic/types.ts";
+import {
+  claimsMissingToolAccess,
+  extractBareSummaryEnvelope,
+  isUnclosedSummaryEnvelope,
+  parseDevinToolRequest,
+} from "./devin-agentic/toolParser.ts";
+import {
+  asRecord,
+  DevinAgenticBridgeError,
+  estimateTokens,
+  type DevinPrompt,
+} from "./devin-agentic/types.ts";
 
 type AcpMessage = {
   jsonrpc: "2.0";
@@ -36,7 +46,15 @@ const REPAIRABLE_TOOL_ERRORS = new Set([
   "mixed_tool_narrative",
   "unexecuted_tool_intent",
   "bare_summary_envelope",
+  "claimed_missing_tools",
+  "plain_text_with_finish_tool",
 ]);
+// The summarizer ACP agent drifts into <summary> reports or narration often enough
+// that a single repair leaves agent loops stalled; each repair is a fresh ACP turn.
+const MAX_REPAIR_ATTEMPTS = Math.min(
+  5,
+  Math.max(0, Number.parseInt(process.env.DEVIN_AGENTIC_MAX_REPAIRS ?? "3", 10) || 0)
+);
 
 function describesUnexecutedToolIntent(text: string): boolean {
   const action = "(?:read|inspect|examine|edit|fix|run|check|test|start)";
@@ -57,18 +75,25 @@ function describesUnexecutedToolIntent(text: string): boolean {
   );
 }
 
+// The summarizer agent's own instructions pull it toward a `<summary>` report. Framing the
+// conversation as a finished "trace", with the output rules only before a 100k+ char body,
+// produced a summary on 11/12 real agentRT turns (swe-2-max, 2026-10-09). Framing it as the
+// live session and restating the output contract after the body produced 12/12 tool calls.
 function framePromptForNoToolsSummarizer(promptText: string): string {
   return [
-    "[Devin Summarizer Bridge]",
-    "Treat the content below as an execution trace whose next assistant output must be determined.",
-    "If another client-owned action is required, return exactly one <tool> JSON envelope using the catalog in the trace and no prose.",
-    "The client will execute that tool; never execute or claim to execute a tool inside Devin.",
-    "The client workspace is /workspace; /home/bridge is only the isolated Devin process home.",
-    "If the task is complete, return only a concise final answer.",
-    "Do not wrap the response in Markdown fences or a <summary> element.",
+    "[Devin Tool-Calling Bridge]",
+    "You are choosing the next step of a coding agent session that is live right now. You are not summarizing it.",
+    "The client owns and executes the tools listed in the conversation; never execute or claim to execute a tool inside Devin.",
+    "Use the client's paths as they appear in the conversation; /home/bridge is only the isolated Devin process home.",
     "",
-    "[Execution Trace]",
+    "[Live Conversation]",
     promptText,
+    "",
+    "[Your Output Now]",
+    "This is the live session, not a finished one. Output exactly one of:",
+    '1. If any client action is still needed: one <tool>{"name":"<tool from the catalog>","arguments":{...}}</tool> and nothing else.',
+    "2. Only if the user's task is fully done: call the catalog's `finish` tool if it has one; otherwise a plain-text final answer.",
+    "Never output <summary>, Markdown fences, a progress report, a plan, or a description of what you will do.",
   ].join("\n");
 }
 
@@ -441,8 +466,17 @@ async function generateAgenticOutput(
   args: Omit<Parameters<typeof runAcpTurn>[0], "promptText">,
   promptText: string
 ) {
-  const first = await runAcpTurn({ ...args, promptText });
-  return first;
+  try {
+    return await runAcpTurn({ ...args, promptText });
+  } catch (error) {
+    // Devin sometimes ends a turn after only thought chunks. Replaying those exact
+    // prompts succeeded on the next turn, so retry once before failing the request.
+    if (!(error instanceof DevinAgenticBridgeError) || error.code !== "empty_acp_output") {
+      throw error;
+    }
+    args.log?.warn?.("DEVIN_AGENTIC", `retry model=${args.model} code=empty_acp_output`);
+    return runAcpTurn({ ...args, promptText });
+  }
 }
 
 function buildRepairInstruction(errorCode: string): string {
@@ -456,7 +490,72 @@ function buildRepairInstruction(errorCode: string): string {
       "Otherwise, return the final user-facing answer as plain text, with no <summary> tags.",
     ].join(" ");
   }
+  if (errorCode === "plain_text_with_finish_tool") {
+    return "The session is live with no time or permission limit beyond the listed tools, and their results come back next turn. If more work is needed, return one <tool> envelope for the next step. If the task is done or truly blocked, call `finish` with the final message.";
+  }
+  if (errorCode === "claimed_missing_tools") {
+    return "The conversation is the live session, not a finished one. The client tools in the catalog are available and the client will run them. Return exactly one standalone <tool> JSON envelope for the next step now.";
+  }
+  if (errorCode === "invalid_tool_json") {
+    return "The <tool> body must be one valid JSON object with balanced braces and nothing after it. Return exactly one standalone <tool> JSON envelope now.";
+  }
   return "Return either plain final text or exactly one standalone <tool> JSON envelope.";
+}
+
+function buildRepairPrompt(
+  promptText: string,
+  error: DevinAgenticBridgeError,
+  attempt: number
+): string {
+  return [
+    promptText,
+    "",
+    "---",
+    "",
+    `[Repair Attempt ${attempt}]`,
+    `The previous output was rejected: ${sanitizeErrorMessage(error.message)}`,
+    buildRepairInstruction(error.code),
+    "Do not narrate a tool action.",
+  ].join("\n");
+}
+
+// A valid tool envelope wins before intent heuristics run, so tool arguments that
+// happen to contain phrases like "let me run" are not misread as narration.
+function interpretAgenticOutput(text: string, prompt: DevinPrompt) {
+  const tool = parseDevinToolRequest(text, prompt.tools, prompt.idSeed);
+  if (tool) return tool;
+  // With a `finish` tool declared, a plain-text ending is never valid: it is how Devin gives up
+  // ("session ended", "restricted to read-only"). Ask for the next tool or `finish` instead of
+  // matching ever-new give-up phrasings.
+  // The OpenAI→Claude translator prefixes client tool names with `proxy_` (CLAUDE_OAUTH_TOOL_PREFIX).
+  if (prompt.tools.some((t) => t.name.replace(/^proxy_/, "") === "finish") && text.trim()) {
+    throw new DevinAgenticBridgeError(
+      "The response ended in plain text, but this client ends a task only through the `finish` tool",
+      "plain_text_with_finish_tool"
+    );
+  }
+  if (prompt.tools.length > 0 && claimsMissingToolAccess(text)) {
+    throw new DevinAgenticBridgeError(
+      "The response claimed tools were unavailable, but client tools are declared",
+      "claimed_missing_tools"
+    );
+  }
+  if (prompt.tools.length > 0 && describesUnexecutedToolIntent(text)) {
+    throw new DevinAgenticBridgeError(
+      "The response described a future action without performing it; call exactly one tool now",
+      "unexecuted_tool_intent"
+    );
+  }
+  if (
+    extractBareSummaryEnvelope(text) !== null ||
+    (prompt.tools.length > 0 && isUnclosedSummaryEnvelope(text))
+  ) {
+    throw new DevinAgenticBridgeError(
+      "The response was a bare <summary> progress report with no tool call or final answer",
+      "bare_summary_envelope"
+    );
+  }
+  return null;
 }
 
 function extractText(value: unknown): string {
@@ -503,56 +602,51 @@ export class DevinCliAgenticExecutor extends BaseExecutor {
       };
 
       let text = await generateAgenticOutput(turnArgs, prompt.text);
-      let tool;
-      try {
-        if (prompt.tools.length > 0 && describesUnexecutedToolIntent(text)) {
-          throw new DevinAgenticBridgeError(
-            "The response described a future action without performing it; call exactly one tool now",
-            "unexecuted_tool_intent"
-          );
-        }
-        tool = parseDevinToolRequest(text, prompt.tools, prompt.idSeed);
-        if (!tool && extractBareSummaryEnvelope(text) !== null) {
-          throw new DevinAgenticBridgeError(
-            "The response was a bare <summary> progress report with no tool call or final answer",
-            "bare_summary_envelope"
-          );
-        }
-      } catch (error) {
-        if (
-          !(error instanceof DevinAgenticBridgeError) ||
-          !REPAIRABLE_TOOL_ERRORS.has(error.code)
-        ) {
-          throw error;
-        }
-        const requiresToolOnRepair = error.code === "unexecuted_tool_intent";
-        const repairPrompt = [
-          prompt.text,
-          "",
-          "---",
-          "",
-          "[Single Repair Attempt]",
-          `The previous output was rejected: ${sanitizeErrorMessage(error.message)}`,
-          buildRepairInstruction(error.code),
-          "Do not narrate a tool action.",
-        ].join("\n");
-        text = await generateAgenticOutput(turnArgs, repairPrompt);
-        tool = parseDevinToolRequest(text, prompt.tools, prompt.idSeed);
-        if (requiresToolOnRepair && !tool) {
-          throw new DevinAgenticBridgeError(
-            "Devin repeated a narrated tool action instead of requesting a tool",
-            "unexecuted_tool_intent",
-            502
-          );
-        }
-        if (!tool && error.code === "bare_summary_envelope") {
-          const stillBare = extractBareSummaryEnvelope(text);
-          if (stillBare !== null) {
-            // Bounded retry exhausted — strip the wrapper and use the inner
-            // body as the final answer rather than surfacing an internal
-            // progress-report format to the caller.
-            text = stillBare;
+      let tool: ReturnType<typeof parseDevinToolRequest> = null;
+      // Without tools (e.g. an agent's history-condensation call) any text is the answer, and a
+      // summary is exactly what was asked for: unwrap it instead of spending repair turns.
+      if (prompt.tools.length === 0) {
+        const trimmed = text.trim();
+        text =
+          extractBareSummaryEnvelope(trimmed) ??
+          (isUnclosedSummaryEnvelope(trimmed) ? trimmed.slice("<summary>".length).trim() : text);
+      }
+      for (let attempt = 0; prompt.tools.length > 0; attempt++) {
+        try {
+          tool = interpretAgenticOutput(text, prompt);
+          break;
+        } catch (error) {
+          if (
+            !(error instanceof DevinAgenticBridgeError) ||
+            !REPAIRABLE_TOOL_ERRORS.has(error.code)
+          ) {
+            throw error;
           }
+          if (attempt >= MAX_REPAIR_ATTEMPTS) {
+            const bare =
+              error.code === "bare_summary_envelope" ? extractBareSummaryEnvelope(text) : null;
+            // Without tools a summary is the answer itself. With tools it is an
+            // unfinished progress report; returning it as final would silently
+            // end the client's agent loop, so fail and let combos fall back.
+            if (bare !== null && prompt.tools.length === 0) {
+              text = bare;
+              tool = null;
+              break;
+            }
+            throw new DevinAgenticBridgeError(
+              `Devin output still invalid after ${attempt} repair attempt(s): ${error.message}`,
+              error.code,
+              502
+            );
+          }
+          log?.warn?.(
+            "DEVIN_AGENTIC",
+            `repair ${attempt + 1}/${MAX_REPAIR_ATTEMPTS} model=${model} code=${error.code}`
+          );
+          text = await generateAgenticOutput(
+            turnArgs,
+            buildRepairPrompt(prompt.text, error, attempt + 1)
+          );
         }
       }
 

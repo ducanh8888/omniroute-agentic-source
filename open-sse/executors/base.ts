@@ -924,9 +924,18 @@ export class BaseExecutor {
       // ceiling (see fetchStartTimeoutPolicy.ts) — non-streaming keeps the flat default.
       // Declared outside the try/catch below so the catch's TIMEOUT log (on the
       // error path) reports the same effective value the fetch actually used.
+      // The cap guards the upstream's headers phase, so it follows what the
+      // upstream is asked for: executors such as codex always request SSE
+      // upstream even when the client sent stream=false, and such an upstream
+      // sends headers immediately — a headers hang there is a real stall.
+      const upstreamStreams =
+        stream ||
+        (transformedBody !== null &&
+          typeof transformedBody === "object" &&
+          (transformedBody as Record<string, unknown>).stream === true);
       const fetchStartTimeoutPolicy = resolveFetchStartTimeout({
         baseTimeoutMs: this.getTimeoutMs(),
-        stream,
+        stream: upstreamStreams,
         // Providers with non-incremental upstreams (whole generation buffered
         // behind the gateway, e.g. opencode-go's Console Go GLM tier) can take
         // minutes before first bytes; the registry overrides the 110s cap.

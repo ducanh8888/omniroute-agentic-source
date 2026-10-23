@@ -70,9 +70,12 @@ function serializeBlock(
     const declared =
       tools.find((tool) => tool.name === name) ??
       tools.find((tool) => tool.name.toLowerCase() === name.toLowerCase() && name !== "");
-    if (!declared) {
+    // Clients (e.g. ones that drop a tool mid-session) can replay history that uses a
+    // tool absent from this request. It is past context only: the parser still limits
+    // new requests to declared tools, so render it instead of failing the whole turn.
+    if (!declared && !name) {
       throw new DevinAgenticBridgeError(
-        `Historical tool_use references undeclared tool: ${name || "unknown"}`,
+        "Historical tool_use is missing a tool name",
         "undeclared_historical_tool"
       );
     }
@@ -80,7 +83,7 @@ function serializeBlock(
     return [
       "[Assistant Tool Use]",
       `id: ${id}`,
-      `name: ${declared.name}`,
+      `name: ${declared ? declared.name : `${name} (no longer available)`}`,
       "arguments:",
       JSON.stringify(record.input || {}, null, 2),
     ].join("\n");
