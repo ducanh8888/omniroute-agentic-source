@@ -4,6 +4,7 @@ import path from "path";
 
 import type { SqliteAdapter } from "../adapters/types";
 import { tryOpenSync } from "../adapters/driverFactory";
+import { chmodQuiet, DB_SECRET_DIR_MODE, DB_SECRET_FILE_MODE } from "../filePermissions";
 import { migrationConsole as console } from "./logger";
 
 export type PreMigrationBackupReceipt = {
@@ -211,7 +212,7 @@ export function createPreMigrationBackup(db: SqliteAdapter): PreMigrationBackupR
 
     const backupDir = path.join(path.dirname(sqliteFile), "db_backups");
     if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
+      fs.mkdirSync(backupDir, { recursive: true, mode: DB_SECRET_DIR_MODE });
       fsyncDirectoryEntry(path.dirname(backupDir));
     }
 
@@ -243,6 +244,8 @@ export function createPreMigrationBackup(db: SqliteAdapter): PreMigrationBackupR
       }
     }
 
+    // Owner-only before publication: the hard link / rename keeps this inode's mode.
+    chmodQuiet(tempPath, DB_SECRET_FILE_MODE);
     const sha256 = hashFileSync(tempPath);
     backupPath = path.join(backupDir, `db_state-${sha256}_pre-migration.sqlite`);
     const reusable = getReusablePreMigrationBackup(backupPath, sha256);
