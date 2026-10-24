@@ -23,6 +23,11 @@ import {
   normalizeCredentialHealthCheckSettings,
 } from "./settings/normalize";
 
+// Memoization is scoped to the settings snapshot returned by getCachedSettings().
+// WeakMap prevents retaining snapshots after the settings cache replaces them.
+const resolvedSettingsCache = new WeakMap<Record<string, unknown>, ResilienceSettings>();
+
+
 // Re-export the settings shape (moved to ./settings/types) so this module's
 // public API is unchanged.
 export type {
@@ -322,10 +327,14 @@ export function resolveResilienceSettings(
   settings: Record<string, unknown> | null | undefined
 ): ResilienceSettings {
   const record = asRecord(settings);
+  const cacheKey = record; // the exact object reference from getCachedSettings()
+  const cached = resolvedSettingsCache.get(cacheKey);
+  if (cached) return cached;
+
   const current = asRecord(record.resilienceSettings);
   const fallback = buildLegacyFallback(record);
 
-  return {
+  const resolved: ResilienceSettings = {
     requestQueue: normalizeRequestQueueSettings(current.requestQueue, fallback.requestQueue),
     connectionCooldown: {
       oauth: normalizeConnectionCooldownProfile(
@@ -380,6 +389,9 @@ export function resolveResilienceSettings(
       fallback.credentialHealthCheck
     ),
   };
+
+  resolvedSettingsCache.set(cacheKey, resolved);
+  return resolved;
 }
 
 export function mergeResilienceSettings(
