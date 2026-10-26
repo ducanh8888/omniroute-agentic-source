@@ -60,6 +60,7 @@ import {
   normalizeGigachatChatUrl,
 } from "@/lib/providers/validation/urlHelpers";
 import { forwardOpencodeClientHeaders } from "../utils/opencodeHeaders.ts";
+import { setUserAgentHeader } from "./base/headers.ts";
 import { resolveZaiUrl } from "./default/zaiFormatOverride.ts";
 import { normalizePoolConfig } from "./default/poolConfig.ts";
 import { acquireNvidiaConcurrencySlot } from "./default/nvidiaConcurrencyGate.ts";
@@ -684,6 +685,17 @@ export class DefaultExecutor extends BaseExecutor {
     // Allowlist-based: only specific x-opencode-* headers and User-Agent are forwarded
     if (clientHeaders) {
       forwardOpencodeClientHeaders(headers, clientHeaders);
+
+      // #15942 follow-up: Anthropic does not let promotional / Max monthly API
+      // credit pay for Claude Code traffic, and it classifies that traffic from
+      // the User-Agent alone (`claude-cli/...` / `claude-code/...`). Forwarding
+      // the client UA made every API-key request fail 400 "Your credit balance
+      // is too low" while a plain request with the same key returned 200. The
+      // beta half of the same issue is filtered in ANTHROPIC_BETA_API_KEY; this
+      // keeps the UA half off the wire for the API-key anthropic provider.
+      if (this.provider === "anthropic") {
+        setUserAgentHeader(headers, "omniroute");
+      }
 
       // #3974: merge the client's negotiated anthropic-beta (allowlisted) into the
       // outbound set. The registry's static ANTHROPIC_BETA_CLAUDE_OAUTH lacks
