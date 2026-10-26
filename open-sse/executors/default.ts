@@ -61,6 +61,7 @@ import {
 } from "@/lib/providers/validation/urlHelpers";
 import { forwardOpencodeClientHeaders } from "../utils/opencodeHeaders.ts";
 import { setUserAgentHeader } from "./base/headers.ts";
+import { stripClaudeCodeIdentityForApiKey } from "./default/anthropicApiKeyIdentity.ts";
 import { resolveZaiUrl } from "./default/zaiFormatOverride.ts";
 import { normalizePoolConfig } from "./default/poolConfig.ts";
 import { acquireNvidiaConcurrencySlot } from "./default/nvidiaConcurrencyGate.ts";
@@ -830,6 +831,7 @@ export class DefaultExecutor extends BaseExecutor {
       withDefaults = defaultPerplexityAgentMaxOutputTokens(withDefaults);
     }
 
+    if (this.provider === "anthropic") withDefaults = stripClaudeCodeIdentityForApiKey(withDefaults);
     if (this.provider === "nvidia") normalizeNvidiaToolCallIds(withDefaults);
     if (this.provider === "openai") withDefaults = normalizeOpenAIToolCallIds(withDefaults);
 
