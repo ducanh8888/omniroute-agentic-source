@@ -198,6 +198,13 @@ async function describeWeightedExclusion(
     }
   }
   if (isModelAvailable && (await isModelAvailable(target.modelStr, target)) !== true) {
+    // A target whose only blocker is rate-limited connections (a fresh 429) is
+    // cooling down, not gone: report it so the emptied pool is waited out and
+    // answered 503, instead of the terminal 404 "no executable targets".
+    const withRateLimited = { ...target, allowRateLimitedConnection: true };
+    if ((await isModelAvailable(target.modelStr, withRateLimited)) === true) {
+      return exclude("rate_limited");
+    }
     return exclude("unavailable");
   }
   return null;

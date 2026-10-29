@@ -75,8 +75,14 @@ async function openBreaker(provider: string) {
   assert.equal(breaker.getStatus().state, "OPEN");
 }
 
+/** Single-shot contract: these cases assert the 503 itself, so skip the empty-pool wait. */
+const NO_WAIT = { resilienceSettings: { comboCooldownWait: { enabled: false } } };
+
 async function run(opts: {
-  isModelAvailable?: (modelStr: string) => Promise<boolean> | boolean;
+  isModelAvailable?: (
+    modelStr: string,
+    target?: { allowRateLimitedConnection?: boolean }
+  ) => Promise<boolean> | boolean;
   settings?: Record<string, unknown> | null;
   log?: ReturnType<typeof createLog>;
   calls?: string[];
@@ -90,7 +96,7 @@ async function run(opts: {
     },
     isModelAvailable: opts.isModelAvailable ?? (async () => true),
     log: opts.log ?? createLog(),
-    settings: opts.settings ?? null,
+    settings: opts.settings === undefined ? NO_WAIT : opts.settings,
     allCombos: null,
   });
 }
@@ -201,4 +207,37 @@ test("a cooling target plus an unavailable one is still 503 — the unavailable 
     "claude:unavailable",
     "openai:model_lockout",
   ]);
+});
+
+test("a target blocked only by rate-limited connections counts as cooling down (503, not 404)", async () => {
+  const calls: string[] = [];
+  const res = await run({
+    calls,
+    isModelAvailable: async (_m, target) => target?.allowRateLimitedConnection === true,
+  });
+  assert.equal(res.status, 503);
+  assert.deepEqual(calls, []);
+  const body = (await res.json()) as {
+    diagnostics: { excluded: Array<{ provider: string; reason: string }> };
+  };
+  assert.deepEqual(body.diagnostics.excluded.map((e) => `${e.provider}:${e.reason}`).sort(), [
+    "claude:rate_limited",
+    "openai:rate_limited",
+  ]);
+});
+
+test("with the cooldown wait on, an emptied pool is waited out and then dispatched", async () => {
+  lockModel("openai", "a", 1_500);
+  lockModel("claude", "b", 1_500);
+  const calls: string[] = [];
+  const res = await run({
+    calls,
+    settings: {
+      resilienceSettings: {
+        comboCooldownWait: { enabled: true, maxWaitMs: 3_000, maxAttempts: 3, budgetMs: 10_000 },
+      },
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
 });

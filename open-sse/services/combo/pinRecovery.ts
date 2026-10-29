@@ -149,7 +149,12 @@ export function buildEmptyComboTargetsPayload(
 
 /** Which weighted-selection gate dropped a target before dispatch. */
 export type PreDispatchExclusionReason =
-  "circuit_open" | "provider_cooldown" | "model_lockout" | "free_tier_drained" | "unavailable";
+  | "circuit_open"
+  | "provider_cooldown"
+  | "model_lockout"
+  | "rate_limited"
+  | "free_tier_drained"
+  | "unavailable";
 
 export interface PreDispatchExclusion {
   provider: string;
@@ -169,6 +174,7 @@ const TEMPORARY_EXCLUSION_REASONS: ReadonlySet<PreDispatchExclusionReason> = new
   "circuit_open",
   "provider_cooldown",
   "model_lockout",
+  "rate_limited",
 ]);
 
 /** One-line operator summary: `openai/a: model_lockout (57s), claude/b: circuit_open`. */
@@ -195,6 +201,9 @@ export function formatPreDispatchExclusions(exclusions: readonly PreDispatchExcl
  * the earliest exclusion to lapse and every excluded target in the diagnostics.
  * Returns null when no resilience gate was involved (caller keeps its 404).
  */
+/** Marks a 503 that means "pool configured but every target excluded right now". */
+export const COMBO_POOL_EMPTY_HEADER = "X-OmniRoute-Combo-Pool-Empty";
+
 export function buildAllTargetsCoolingDownResponse(
   exclusions: readonly PreDispatchExclusion[]
 ): Response | null {
@@ -221,5 +230,6 @@ export function buildAllTargetsCoolingDownResponse(
   if (retryAfterSeconds !== undefined) {
     response.headers.set("Retry-After", String(retryAfterSeconds));
   }
+  response.headers.set(COMBO_POOL_EMPTY_HEADER, "1");
   return response;
 }

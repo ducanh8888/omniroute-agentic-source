@@ -128,6 +128,7 @@ import { fetchResetAwareQuotaWithCache, preScreenTargets } from "./combo/quotaSt
 import { buildAutoQuotaThresholds } from "./combo/quotaExhaustionCutoff.ts";
 import { expandTargetsByFingerprints } from "./combo/fingerprintExpansion.ts";
 import { resolveComboTargetPipeline } from "./combo/targetResolution.ts";
+import { waitOutEmptyComboPool } from "./combo/emptyPoolWait.ts";
 import { dispatchWithCooldownRetry } from "./combo/comboAttemptLoop.ts";
 import { evaluateExecuteTargetGates } from "./combo/executeTargetGates.ts";
 import { executeTargetAttempt } from "./combo/executeTargetAttempt.ts";
@@ -835,23 +836,32 @@ async function handleComboChatInner({
   const maxSetRetries = activeNativeTurnPin ? 0 : (config.maxSetRetries ?? 0);
   const setRetryDelayMs = resolveDelayMs(config.setRetryDelayMs, 2000);
 
-  const targetResolution = await resolveComboTargetPipeline({
-    body,
-    combo,
-    strategy,
-    config,
-    settings,
-    allCombos,
-    relayOptions,
+  const resolveTargets = () =>
+    resolveComboTargetPipeline({
+      body,
+      combo,
+      strategy,
+      config,
+      settings,
+      allCombos,
+      relayOptions,
+      signal,
+      apiKeyAllowedConnections,
+      log,
+      resilienceSettings,
+      isModelAvailable,
+      handleSingleModelWithTimeout,
+      buildAutoCandidates,
+      hiddenModelsByProvider,
+    });
+  const targetResolution = await waitOutEmptyComboPool(
+    await resolveTargets(),
+    resolveTargets,
+    resilienceSettings.comboCooldownWait,
     signal,
-    apiKeyAllowedConnections,
     log,
-    resilienceSettings,
-    isModelAvailable,
-    handleSingleModelWithTimeout,
-    buildAutoCandidates,
-    hiddenModelsByProvider,
-  });
+    combo.name
+  );
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap } = targetResolution;
   const _sticky = targetResolution.sticky;
