@@ -11,10 +11,10 @@ const { handleEmbedding } = await import("../../open-sse/handlers/embeddings.ts"
 // Ported from upstream decolua/9router#1366 (author @nguyenha935).
 // Gemini embedding models can return 3072 dimensions by default. OpenAI-compatible
 // clients may request a smaller embedding (e.g. 1536 for pgvector schemas) via the
-// `dimensions` field. The Gemini native API uses `outputDimensionality` instead;
-// Google's OpenAI-compatibility shim does not document the `dimensions` translation,
-// so OmniRoute must forward `outputDimensionality` alongside `dimensions` for Gemini
-// embedding requests to guarantee the requested vector size lands at the model.
+// `dimensions` field. Text requests go to Google's OpenAI-compatible endpoint, which
+// honors `dimensions` (verified live 2026-10-30: 768/1536 returned as requested) and
+// rejects the native `outputDimensionality` field with 400 "Unknown name
+// \"outputDimensionality\": Cannot find field". So only `dimensions` is forwarded.
 
 function captureFetch(captured: { body?: Record<string, unknown> }) {
   return async (_url: unknown, options: { headers?: unknown; body?: unknown } = {}) => {
@@ -29,7 +29,7 @@ function captureFetch(captured: { body?: Record<string, unknown> }) {
   };
 }
 
-test("handleEmbedding forwards Gemini dimensions as outputDimensionality (single input)", async () => {
+test("handleEmbedding forwards Gemini dimensions without outputDimensionality (single input)", async () => {
   const originalFetch = globalThis.fetch;
   const captured: { body?: Record<string, unknown> } = {};
   globalThis.fetch = captureFetch(captured) as typeof fetch;
@@ -48,15 +48,14 @@ test("handleEmbedding forwards Gemini dimensions as outputDimensionality (single
     assert.equal(result.success, true);
     // OpenAI-style `dimensions` must still be forwarded (back-compat).
     assert.equal(captured.body?.dimensions, 1536);
-    // Gemini-native `outputDimensionality` must also be present so the upstream
-    // returns the requested vector size regardless of the OpenAI-shim behavior.
-    assert.equal(captured.body?.outputDimensionality, 1536);
+    // The OpenAI-compatible endpoint rejects the native field, so it must not be sent.
+    assert.equal(captured.body?.outputDimensionality, undefined);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test("handleEmbedding forwards Gemini dimensions as outputDimensionality (batch input)", async () => {
+test("handleEmbedding forwards Gemini dimensions without outputDimensionality (batch input)", async () => {
   const originalFetch = globalThis.fetch;
   const captured: { body?: Record<string, unknown> } = {};
   globalThis.fetch = captureFetch(captured) as typeof fetch;
@@ -74,7 +73,7 @@ test("handleEmbedding forwards Gemini dimensions as outputDimensionality (batch 
 
     assert.equal(result.success, true);
     assert.equal(captured.body?.dimensions, 1536);
-    assert.equal(captured.body?.outputDimensionality, 1536);
+    assert.equal(captured.body?.outputDimensionality, undefined);
   } finally {
     globalThis.fetch = originalFetch;
   }
