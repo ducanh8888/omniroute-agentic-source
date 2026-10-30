@@ -28,6 +28,7 @@ import {
   getCodexUserAgent,
   normalizeCodexSessionId,
 } from "../config/codexClient.ts";
+import { deriveCodexConversationId } from "./codex/conversationId.ts";
 import type { KeyHealth } from "../services/apiKeyRotator.ts";
 import {
   applyCodexClientIdentityHeaders,
@@ -1195,7 +1196,8 @@ export class CodexExecutor extends BaseExecutor {
     stream = true,
     clientHeaders?: Record<string, string> | null,
     model?: string,
-    health?: Record<string, KeyHealth>
+    health?: Record<string, KeyHealth>,
+    body?: Record<string, unknown> | null
   ) {
     const isCompactRequest = isCompactResponsesEndpoint(credentials?.requestEndpointPath);
     const headers = super.buildHeaders(
@@ -1233,7 +1235,7 @@ export class CodexExecutor extends BaseExecutor {
     // session_id header — enables prompt cache affinity on the Codex backend.
     // The official Codex client sets this to conversation_id (a stable UUID per session).
     // Ref: openai/codex codex-api/src/requests/headers.rs build_conversation_headers()
-    const cacheSessionId = this.getPromptCacheSessionId(credentials, null);
+    const cacheSessionId = this.getPromptCacheSessionId(credentials, body ?? null);
     if (cacheSessionId) {
       headers["session_id"] = cacheSessionId;
     }
@@ -1271,8 +1273,11 @@ export class CodexExecutor extends BaseExecutor {
     if (normalizedSessionId) {
       return normalizedSessionId;
     }
-    // Fall back to workspaceId (account-wide) — better than nothing
-    return normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId) || null;
+    const workspaceId = credentials?.providerSpecificData?.workspaceId;
+    const derived = deriveCodexConversationId(body, workspaceId);
+    if (derived) return derived;
+    // Last resort only (no session header, no user turn): account-wide workspaceId.
+    return normalizeCodexSessionId(workspaceId) || null;
   }
 
   /**
