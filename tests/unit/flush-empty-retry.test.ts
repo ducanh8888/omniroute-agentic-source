@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 const {
   isUselessEmptyTurn,
+  isMuteDirectTurn,
+  resolveEmptyTurnReplayPath,
   summarizeReplayedUpstreamTurn,
   readBoundedResponseText,
   readBoundedResponseOutcome,
@@ -51,6 +53,18 @@ test("legit finish reasons are not empty turns", () => {
 
 test("tool calls present are not an empty turn", () => {
   assert.equal(isUselessEmptyTurn({ ...base, toolCallsPresent: true }), false);
+});
+
+test("direct replay judges visible output instead of trusting token usage", () => {
+  assert.equal(resolveEmptyTurnReplayPath(FORMATS.OPENAI, FORMATS.OPENAI), "direct");
+  assert.equal(resolveEmptyTurnReplayPath(FORMATS.GEMINI, FORMATS.GEMINI), "translated");
+  assert.equal(isUselessEmptyTurn({ ...base, hasValidUsage: true }), false);
+  assert.equal(isMuteDirectTurn({ ...base, hasValidUsage: true }), true);
+  assert.equal(isMuteDirectTurn({ ...base, contentText: "hello" }), false);
+  assert.equal(isMuteDirectTurn({ ...base, contentText: "   " }), true);
+  assert.equal(isMuteDirectTurn({ ...base, reasoningText: "thinking" }), true);
+  assert.equal(isMuteDirectTurn({ ...base, toolCallsPresent: true }), false);
+  assert.equal(isMuteDirectTurn({ ...base, finishReason: "length" }), false);
 });
 
 test("shared core matches the frozen guard condition", () => {

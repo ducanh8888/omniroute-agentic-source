@@ -45,10 +45,12 @@ import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailConte
 import { storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
 import { buildNonStreamingResponseHeaders } from "./chatCore/nonStreamingResponseHeaders.ts";
 import { maybeWrapForcedNonStreamingResponsesJson } from "./chatCore/responsesJsonToSse.ts";
+import { inheritTruncatedStreamPolicy } from "../utils/truncatedStreamPolicy.ts";
 import { enforceOutputTokenBudget } from "./chatCore/outputTokenBudget.ts";
 import { maybeConvertJsonBodyToSse } from "./chatCore/jsonBodyToSse.ts";
 import { withResilienceActionsContext } from "./chatCore/resilienceAttemptContext.ts";
 import { runEmptyTurnRetryLoop } from "./chatCore/emptyTurnRetryLoop.ts";
+import { resolveEmptyTurnReplayPath } from "../utils/emptyTurnRetry.ts";
 import { notePreviousResponseResumed } from "./chatCore/resumedResilienceNotes.ts";
 import { assembleStreamingResponseHeaders } from "./chatCore/streamingResponseHeaders.ts";
 import { storeStreamingSemanticCacheResponse } from "./chatCore/streamingSemanticCacheStore.ts";
@@ -5782,11 +5784,14 @@ async function handleChatCoreInner({
 
       return {
         success: true,
-        response: maybeWrapForcedNonStreamingResponsesJson({
-          clientRequestedResponsesStream,
-          body: translatedResponse,
-          headers: responseHeaders,
-        }),
+        response: inheritTruncatedStreamPolicy(
+          providerResponse,
+          maybeWrapForcedNonStreamingResponsesJson({
+            clientRequestedResponsesStream,
+            body: translatedResponse,
+            headers: responseHeaders,
+          })
+        ),
       };
     } catch (error) {
       trackPendingRequest(model, provider, pendingConnId, false, undefined, pendingRequestId);
@@ -5947,10 +5952,11 @@ async function handleChatCoreInner({
     } catch {
       flushEmptyRetryArmed = false;
     }
+    const replayPath = resolveEmptyTurnReplayPath(targetFormat, clientResponseFormat);
     const isTranslatePath =
       targetFormat === FORMATS.OPENAI_RESPONSES ||
       needsTranslation(targetFormat, clientResponseFormat);
-    if (flushEmptyRetryArmed && isTranslatePath) {
+    if (flushEmptyRetryArmed && (isTranslatePath || replayPath === "direct")) {
       const retried = await runEmptyTurnRetryLoop({
         providerResponse,
         credentials,

@@ -299,7 +299,12 @@ export function translateNonStreamingResponse(
 
     const createdAt = toNumber(response.created_at, Math.floor(Date.now() / 1000));
     const model = toString(response.model || responseRoot.model, "openai-responses");
-    const finishReason = toolCalls.length > 0 ? "tool_calls" : "stop";
+    const finishReason =
+      toolCalls.length > 0
+        ? "tool_calls"
+        : response.status === "incomplete"
+          ? "length"
+          : "stop";
 
     const result: JsonRecord = {
       id: `chatcmpl-${toString(response.id, String(Date.now()))}`,

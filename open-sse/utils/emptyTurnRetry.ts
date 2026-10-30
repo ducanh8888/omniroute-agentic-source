@@ -13,6 +13,9 @@ import { isEmptyTurnCore } from "./streamEmptyChoices.ts";
 import { sanitizeStreamingChunk } from "../handlers/responseSanitizer.ts";
 import { getAnyReasoningValue, getReadableReasoningValue } from "./reasoningFields.ts";
 
+const SYSTEM_ECHO_THRESHOLD = 1000;
+const DRAFT_BLOCK_PATTERN = /<(summary|analysis|system-reminder)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+
 /** Max upstream bytes buffered for flush-empty-retry classification (flag-gated). */
 export const FLUSH_EMPTY_RETRY_MAX_BYTES = 256_000;
 
@@ -37,10 +40,22 @@ export type EmptyTurnSummary = {
  * zero-valuable-chunk turn via shared `isEmptyTurnCore`). Legit empty stops
  * (length/tool_calls/content_filter) and tool-call turns are never empty.
  */
+export function hasUsableContentText(contentText: string | null | undefined): boolean {
+  const text = typeof contentText === "string" ? contentText : "";
+  if (!text.trim()) return false;
+  let hasSubstantialBlock = false;
+  const stripped = text.replace(DRAFT_BLOCK_PATTERN, (_match, _tag, inner: string) => {
+    if (inner.length >= SYSTEM_ECHO_THRESHOLD) hasSubstantialBlock = true;
+    return "";
+  });
+  return hasSubstantialBlock || stripped.trim().length > 0;
+}
+
 export function isUselessEmptyTurn(summary: EmptyTurnSummary): boolean {
   if (LEGIT_EMPTY_TURN_FINISH.has(summary.finishReason)) return false;
   if (summary.toolCallsPresent) return false;
-  if (summary.contentText.length > 0) return false;
+  if (hasUsableContentText(summary.contentText)) return false;
+  if (summary.contentText.trim().length > 0) return true;
   // Reasoning-only arm: non-empty reasoning with no content. The stop gate
   // applies to chat turns (finish=stop disambiguates from mid-stream deltas);
   // Responses translators never set a probe finish reason, so Responses
@@ -52,6 +67,41 @@ export function isUselessEmptyTurn(summary: EmptyTurnSummary): boolean {
   )
     return true;
   return isEmptyTurnCore(summary.forwardedValuableChunk, summary.hasValidUsage);
+}
+
+/**
+ * Which rule judges a buffered turn.
+ *
+ * - `translated`: the historical classifier (`isUselessEmptyTurn`).
+ * - `direct`: the upstream answer reaches the client untranslated in the
+ *   chat-completions shape, which the bounded probe reads exactly: the usable
+ *   output of the turn decides (`isMuteDirectTurn`).
+ *
+ * Every other pair (including a same-format claude or gemini pair) keeps the
+ * historical classifier.
+ */
+export type EmptyTurnReplayPath = "translated" | "direct";
+
+export function resolveEmptyTurnReplayPath(
+  upstreamFormat: string,
+  clientFormat: string
+): EmptyTurnReplayPath {
+  return upstreamFormat === FORMATS.OPENAI && clientFormat === FORMATS.OPENAI
+    ? "direct"
+    : "translated";
+}
+
+/**
+ * The direct-path rule: a turn is mute when it produced neither usable text nor
+ * a tool call, whatever number of tokens it spent. `isUselessEmptyTurn` lets a
+ * blank turn pass when the upstream reported usage; on the direct path that
+ * usage is the cost of the missing answer, so the turn is replayed instead.
+ * Legit empty stops (length, tool_calls, content_filter) are never mute.
+ */
+export function isMuteDirectTurn(summary: EmptyTurnSummary): boolean {
+  if (LEGIT_EMPTY_TURN_FINISH.has(summary.finishReason)) return false;
+  if (summary.toolCallsPresent) return false;
+  return !hasUsableContentText(summary.contentText);
 }
 
 /** A read that outlived the idle budget, kept distinct from a real chunk. */
@@ -378,7 +428,13 @@ export function judgeBufferedTurn(
   }
   const summary = summarizeReplayedUpstreamTurn(read.text, targetFormat, clientFormat);
   if (!summary) return { kind: "pass", why: "turn could not be summarized" };
-  return isUselessEmptyTurn(summary)
+  // The replay path picks the rule: the direct path judges the usable output,
+  // every other path keeps the historical classifier.
+  const mute =
+    resolveEmptyTurnReplayPath(targetFormat, clientFormat) === "direct"
+      ? isMuteDirectTurn(summary)
+      : isUselessEmptyTurn(summary);
+  return mute
     ? { kind: "retry", reason: "empty turn" }
     : { kind: "pass", why: "turn has usable content" };
 }
@@ -650,7 +706,7 @@ function buildProbeSummary(probe: ProbeAccum): EmptyTurnSummary {
  */
 export function isUsefulSummary(summary: EmptyTurnSummary | null): boolean {
   if (!summary) return false;
-  return summary.contentText.length > 0 || summary.toolCallsPresent;
+  return hasUsableContentText(summary.contentText) || summary.toolCallsPresent;
 }
 
 /**
