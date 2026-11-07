@@ -36,6 +36,8 @@ import {
 import { isEmptyContentResponse } from "../../services/errorClassifier.ts";
 import { FORMATS } from "../../translator/formats.ts";
 import { hasActiveClaudeThinking } from "../../utils/thinkingBudget.ts";
+import { resolveNonStreamingBodyTimeoutMs } from "./nonStreamingResponseBody.ts";
+import { resolveConnectionTimeoutMs } from "./upstreamTimeouts.ts";
 
 /* -- exported types -------------------------------------------------------- */
 
@@ -628,6 +630,12 @@ export async function runNonStreamingProviderLeg(
               targetFormat,
               model: nextModel,
               log,
+              bodyTimeoutMs: resolveNonStreamingBodyTimeoutMs(
+                resolveConnectionTimeoutMs(
+                  (fallbackResult._executionCredentials as Record<string, unknown> | undefined)
+                    ?.providerSpecificData
+                )
+              ),
             });
             if (fallbackParsed.kind !== "invalid_sse" && fallbackParsed.kind !== "invalid_json") {
               return finishOk(input, {
@@ -707,6 +715,12 @@ export async function runNonStreamingProviderLeg(
               targetFormat,
               model: nextModel,
               log,
+              bodyTimeoutMs: resolveNonStreamingBodyTimeoutMs(
+                resolveConnectionTimeoutMs(
+                  (fallbackResult._executionCredentials as Record<string, unknown> | undefined)
+                    ?.providerSpecificData
+                )
+              ),
             });
             if (fallbackParsed.kind !== "invalid_sse" && fallbackParsed.kind !== "invalid_json") {
               return finishOk(input, {
@@ -797,6 +811,12 @@ export async function runNonStreamingProviderLeg(
     targetFormat,
     model: currentModel,
     log,
+    bodyTimeoutMs: resolveNonStreamingBodyTimeoutMs(
+      resolveConnectionTimeoutMs(
+        (executorResult._executionCredentials as Record<string, unknown> | undefined)
+          ?.providerSpecificData
+      )
+    ),
   });
 
   if (parsed.kind === "invalid_sse") {
@@ -898,6 +918,12 @@ export async function runNonStreamingProviderLeg(
             targetFormat,
             model: currentModel,
             log,
+            bodyTimeoutMs: resolveNonStreamingBodyTimeoutMs(
+              resolveConnectionTimeoutMs(
+                (retryResult._executionCredentials as Record<string, unknown> | undefined)
+                  ?.providerSpecificData
+              )
+            ),
           });
           if (retryParsed.kind !== "invalid_sse" && retryParsed.kind !== "invalid_json") {
             ({ body: unwrapped, error: envError } = unwrapClinepassEnvelope(
@@ -1018,6 +1044,12 @@ export async function runNonStreamingProviderLeg(
               targetFormat,
               model: nextModel,
               log,
+              bodyTimeoutMs: resolveNonStreamingBodyTimeoutMs(
+                resolveConnectionTimeoutMs(
+                  (fallbackResult._executionCredentials as Record<string, unknown> | undefined)
+                    ?.providerSpecificData
+                )
+              ),
             });
             if (fallbackParsed.kind !== "invalid_sse" && fallbackParsed.kind !== "invalid_json") {
               responseBody = fallbackParsed.responseBody;

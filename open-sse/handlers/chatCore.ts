@@ -255,7 +255,10 @@ import { wasRefreshTokenRotated } from "@omniroute/open-sse/services/refreshSeri
 import { connectionHasExtraKeys } from "../services/apiKeyRotator.ts";
 import { recordKeyHealthStatus as recordKeyHealthStatusFor } from "./chatCore/keyHealth.ts";
 import { getSkillsModelIdForFormat } from "./chatCore/skillsFormat.ts";
-import { readNonStreamingResponseBody } from "./chatCore/nonStreamingResponseBody.ts";
+import {
+  readNonStreamingResponseBody,
+  resolveNonStreamingBodyTimeoutMs,
+} from "./chatCore/nonStreamingResponseBody.ts";
 import {
   createSafeAbortError,
   createStreamingErrorResult,
@@ -3588,7 +3591,14 @@ async function handleChatCoreInner({
         const payload = await readNonStreamingResponseBody(
           rawResult.response,
           contentType,
-          upstreamStream
+          upstreamStream,
+          undefined,
+          resolveNonStreamingBodyTimeoutMs(
+            resolveConnectionTimeoutMs(
+              (rawResult._executionCredentials?.providerSpecificData ??
+                credentials?.providerSpecificData) as unknown
+            )
+          )
         );
         // Use the exact execution credential selected for this request. Model capability
         // failures stay in routing telemetry; authoritative success only recovers this key.

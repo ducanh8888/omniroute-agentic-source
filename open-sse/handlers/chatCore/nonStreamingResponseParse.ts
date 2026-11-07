@@ -66,12 +66,19 @@ export async function parseNonStreamingResponseBody(opts: {
   targetFormat: string;
   model: string;
   log?: LoggerLike;
+  bodyTimeoutMs?: number;
 }): Promise<NonStreamingParseResult> {
   const { providerResponse, upstreamStream, providerHeaders, finalBody, targetFormat, model, log } =
     opts;
 
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
-  const rawBody = await readNonStreamingResponseBody(providerResponse, contentType, upstreamStream);
+  const rawBody = await readNonStreamingResponseBody(
+    providerResponse,
+    contentType,
+    upstreamStream,
+    undefined,
+    opts.bodyTimeoutMs
+  );
   const normalizedProviderPayload = normalizePayloadForLog(rawBody);
   const looksLikeSSE =
     contentType.includes("text/event-stream") ||

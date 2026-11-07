@@ -47,11 +47,26 @@ export const MAX_NONSTREAMING_RESPONSE_BYTES = (() => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_NONSTREAMING_RESPONSE_BYTES;
 })();
 
+/**
+ * Whole-body read budget for a non-streaming upstream response. A connection-level
+ * `providerSpecificData.timeoutMs` (slow-model tier) may only RAISE the global
+ * FETCH_BODY_TIMEOUT_MS, so long-reasoning per-request-billed providers are not cut
+ * off (and re-billed) at the global 90s deadline.
+ */
+export function resolveNonStreamingBodyTimeoutMs(connectionTimeoutMs?: number): number {
+  if (typeof connectionTimeoutMs !== "number" || !Number.isFinite(connectionTimeoutMs)) {
+    return FETCH_BODY_TIMEOUT_MS;
+  }
+  if (FETCH_BODY_TIMEOUT_MS <= 0) return FETCH_BODY_TIMEOUT_MS;
+  return Math.max(FETCH_BODY_TIMEOUT_MS, Math.floor(connectionTimeoutMs));
+}
+
 export async function readNonStreamingResponseBody(
   response: Response,
   contentType: string,
   upstreamStream: boolean,
-  maxBytes: number = MAX_NONSTREAMING_RESPONSE_BYTES
+  maxBytes: number = MAX_NONSTREAMING_RESPONSE_BYTES,
+  bodyTimeoutMs: number = FETCH_BODY_TIMEOUT_MS
 ): Promise<string> {
   if (
     !upstreamStream ||
@@ -63,10 +78,10 @@ export async function readNonStreamingResponseBody(
     if (Number.isFinite(declared) && declared > maxBytes) {
       throw new NonStreamingResponseTooLargeError(declared, maxBytes);
     }
-    return withBodyTimeout<string>(response.text());
+    return withBodyTimeout<string>(response.text(), bodyTimeoutMs);
   }
 
-  return drainNonStreamingSseBody(response.body, maxBytes);
+  return drainNonStreamingSseBody(response.body, maxBytes, bodyTimeoutMs);
 }
 
 /**
@@ -90,11 +105,12 @@ function cancelNonStreamingReader(
 /** Read the next chunk under the body-timeout deadline, normalizing end/empty cases. */
 async function readNextNonStreamingChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  deadline: number
+  deadline: number,
+  bodyTimeoutMs: number
 ): Promise<NonStreamingChunk> {
   const timeoutMs = deadline > 0 ? deadline - Date.now() : 0;
   if (deadline > 0 && timeoutMs <= 0) {
-    throw createBodyTimeoutError(FETCH_BODY_TIMEOUT_MS);
+    throw createBodyTimeoutError(bodyTimeoutMs);
   }
   const { done, value } = await readStreamChunkWithTimeout(reader, timeoutMs);
   if (done) return { kind: "done" };
@@ -104,7 +120,8 @@ async function readNextNonStreamingChunk(
 
 async function drainNonStreamingSseBody(
   body: ReadableStream<Uint8Array>,
-  maxBytes: number
+  maxBytes: number,
+  bodyTimeoutMs: number
 ): Promise<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -114,7 +131,7 @@ async function drainNonStreamingSseBody(
   };
   let rawBody = "";
   let bytesSeen = 0;
-  const deadline = FETCH_BODY_TIMEOUT_MS > 0 ? Date.now() + FETCH_BODY_TIMEOUT_MS : 0;
+  const deadline = bodyTimeoutMs > 0 ? Date.now() + bodyTimeoutMs : 0;
   let cancelRequested = false;
   const requestCancel = (reason: unknown) => {
     if (cancelRequested) return;
@@ -124,7 +141,7 @@ async function drainNonStreamingSseBody(
 
   try {
     while (true) {
-      const next = await readNextNonStreamingChunk(reader, deadline);
+      const next = await readNextNonStreamingChunk(reader, deadline, bodyTimeoutMs);
       if (next.kind === "done") break;
       if (next.kind === "skip") continue;
 
