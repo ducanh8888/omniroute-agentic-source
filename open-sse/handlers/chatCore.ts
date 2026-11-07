@@ -3118,11 +3118,17 @@ async function handleChatCoreInner({
 
   const dedupRequestBody = { ...translatedBody, model: `${provider}/${model}`, stream };
   const dedupEnabled = shouldDeduplicate(dedupRequestBody);
-  // Namespaced by the calling API key: dedup hands the SAME response object to
-  // every joiner, so a shared hash across keys is a cross-principal response
-  // leak (GHSA-6c7w-56xp-wpc6).
+  // Namespaced by the calling API key AND the selected provider connection: dedup
+  // hands the SAME response object to every joiner, so a shared hash across keys
+  // is a cross-principal response leak (GHSA-6c7w-56xp-wpc6), and a shared hash
+  // across connections serves the request from an account the caller did not
+  // select (upstream #19099). Identical requests on the same connection still join.
   const dedupHash = dedupEnabled
-    ? computeRequestHash(dedupRequestBody, apiKeyInfo?.id, trustedEffortContext)
+    ? computeRequestHash(
+        dedupRequestBody,
+        `${apiKeyInfo?.id ?? ""}:${getCurrentConnectionId() ?? ""}`,
+        trustedEffortContext
+      )
     : null;
 
   const executeProviderRequest = async (modelToCall = effectiveModel, allowDedup = false) => {
@@ -4150,7 +4156,10 @@ async function handleChatCoreInner({
     try {
       const pipelineOutcome = await runProviderExecutionPipeline({
         policy: {
-          allowAccountRotation: !managedLease && comboStrategy !== "context-relay",
+          // A connection pin is strict: in-pipeline rotation must not answer a pinned
+          // 429 from another account (upstream #19099).
+          allowAccountRotation:
+            !managedLease && comboStrategy !== "context-relay" && !forcedConnectionId,
           allowModelFallback: true,
           expectedConnectionId: managedLease
             ? String(getCurrentConnectionId() || connectionId || "") || undefined
@@ -5134,7 +5143,10 @@ async function handleChatCoreInner({
         expectedConnectionId: managedLease
           ? String(getCurrentConnectionId() || connectionId || "") || undefined
           : undefined,
-        allowAccountRotation: !managedLease && comboStrategy !== "context-relay",
+        // A connection pin is strict: in-pipeline rotation must not answer a pinned
+          // 429 from another account (upstream #19099).
+          allowAccountRotation:
+            !managedLease && comboStrategy !== "context-relay" && !forcedConnectionId,
         allowModelFallback: true,
         executeProviderRequest: (modelToCall, allowDedup) =>
           executeProviderRequest(modelToCall, allowDedup),

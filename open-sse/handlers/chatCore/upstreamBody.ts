@@ -255,7 +255,18 @@ function normalizeAttemptBody(opts: PrepareUpstreamBodyOptions): Body {
     translatedBody.reasoning_effort !== undefined ||
     translatedBody.reasoning !== undefined ||
     translatedBody.thinking !== undefined;
-  let bodyToSend: Body = { ...structuredClone(translatedBody), model: modelToCall };
+  // Codex's Responses transform normalizes input into new item records before
+  // mutation, so its potentially huge input history can stay shared (upstream
+  // #19139). Every other field is still copied deeply so the normalizers below
+  // never mutate the caller's body; other targets keep full isolation.
+  let attemptSource: Body;
+  if (provider === "codex" && targetFormat === FORMATS.OPENAI_RESPONSES) {
+    const { input, ...rest } = translatedBody;
+    attemptSource = { ...structuredClone(rest), ...(input !== undefined ? { input } : {}) };
+  } else {
+    attemptSource = structuredClone(translatedBody);
+  }
+  let bodyToSend: Body = { ...attemptSource, model: modelToCall };
   bodyToSend = normalizeThinkingForModel(bodyToSend, modelToCall);
   bodyToSend = normalizeClaudeAdaptiveThinking(bodyToSend, modelToCall);
   bodyToSend = normalizeClaudeDisabledThinkingEffort(bodyToSend, modelToCall, provider);
