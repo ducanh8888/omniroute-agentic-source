@@ -5,6 +5,7 @@ import {
   ensureStreamReadiness,
   hasStreamReadinessSignal,
   hasUsefulStreamContent,
+  createStreamContentWatcher,
 } from "../../open-sse/utils/streamReadiness.ts";
 import { checkFallbackError } from "../../open-sse/services/accountFallback.ts";
 import { resolveStreamReadinessClassificationError } from "../../src/sse/handlers/chatPredicates.ts";
@@ -242,6 +243,57 @@ test("hasUsefulStreamContent detects text, reasoning, and tool deltas", () => {
     ),
     true
   );
+});
+
+test("hasUsefulStreamContent counts a finished image_generation_call as output", () => {
+  const imageItem = {
+    id: "ig_1",
+    type: "image_generation_call",
+    status: "completed",
+    result: "iVBORw0KGgo=",
+    revised_prompt: "a red cube",
+  };
+  assert.equal(
+    hasUsefulStreamContent(
+      `data: ${JSON.stringify({ type: "response.output_item.done", item: imageItem })}\n\n`
+    ),
+    true
+  );
+  assert.equal(
+    hasUsefulStreamContent(
+      `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [imageItem] } })}\n\n`
+    ),
+    true
+  );
+  // An image call that has not produced bytes yet is not output.
+  assert.equal(
+    hasUsefulStreamContent(
+      `data: ${JSON.stringify({ type: "response.output_item.added", item: { ...imageItem, status: "in_progress", result: "" } })}\n\n`
+    ),
+    false
+  );
+});
+
+test("stream content watcher does not flag an image-only Responses stream as empty", () => {
+  const watcher = createStreamContentWatcher();
+  const imageItem = { id: "ig_1", type: "image_generation_call", result: "iVBORw0KGgo=" };
+  const emptyMessage = {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text: "" }],
+  };
+  watcher.note(
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: imageItem })}\n\n`
+  );
+  watcher.note(
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", item: emptyMessage })}\n\n`
+  );
+  watcher.note(
+    `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [imageItem, emptyMessage] } })}\n\n`
+  );
+  watcher.finish();
+  assert.equal(watcher.sawSseFrame(), true);
+  assert.equal(watcher.sawContent(), true);
 });
 
 test("hasStreamReadinessSignal accepts any non-ping structured SSE event", () => {

@@ -171,13 +171,28 @@ export function pinIsDurablyUnhealthy(
  * active connections, and decide via {@link pinIsDurablyUnhealthy}. Fail-open
  * (return false) on any error so a lookup bug never drops a healthy pin.
  */
+// Connections of a compatible node are stored under the node id
+// (`openai-compatible-responses-<uuid>`), while the pinned model string carries
+// the user-defined prefix (`xingchi/gpt-6.1-sol`). Looking connections up by the
+// prefix finds none, so the pin was always judged durably down and dropped.
+async function resolveCompatibleNodeProviderId(provider: string): Promise<string> {
+  try {
+    const { getCachedProviderNodes } = await import("@/lib/db/readCache");
+    const nodes = await getCachedProviderNodes();
+    const node = nodes.find((n) => n && n.prefix === provider);
+    return node?.id ? String(node.id) : provider;
+  } catch {
+    return provider;
+  }
+}
+
 async function isPinnedModelDurablyUnhealthy(pinnedModel: string): Promise<boolean> {
   try {
     const provider = parseModel(pinnedModel).provider;
     if (!provider) return false;
     const circuitState = getCircuitBreaker(provider)?.getStatus?.()?.state;
     const connections = (await getCachedProviderConnections({
-      provider,
+      provider: await resolveCompatibleNodeProviderId(provider),
       isActive: true,
     })) as Array<{
       testStatus?: string | null;

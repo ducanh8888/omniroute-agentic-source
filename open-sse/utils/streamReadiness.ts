@@ -59,6 +59,9 @@ function hasUsefulValue(value: unknown): boolean {
   // tripping the #8649 empty-content guard.
   // This shape is specific to Responses streams; chat-completion frames do not produce it.
   if (value.type === "compaction" && hasNonEmptyString(value.encrypted_content)) return true;
+  // A finished hosted image_generation_call is the turn's output too: the model
+  // may answer with only the image and an empty assistant message.
+  if (value.type === "image_generation_call" && hasNonEmptyString(value.result)) return true;
 
   for (const key of [
     "content",
@@ -92,6 +95,7 @@ function hasUsefulValue(value: unknown): boolean {
     "function_call",
     "function_call_output",
     "output",
+    "item",
     "content_block",
     "response",
     "choices",
