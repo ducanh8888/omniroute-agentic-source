@@ -1,3 +1,17 @@
+> [!NOTE]
+> **This is a personal, customised fork of [OmniRoute](https://github.com/diegosouzapw/OmniRoute) by [diegosouzapw](https://github.com/diegosouzapw), not the official project.**
+> It is based on upstream **v3.8.51** (`c1e30b76`) with local patches and selected upstream fixes cherry-picked from later releases. Licensed MIT, same as upstream (see [LICENSE](LICENSE)).
+>
+> - No releases, npm packages or Docker images are published from this repository; build from source (`docker build --target runner-base .`). The badges, install commands and links below are upstream's and point to the official project.
+> - For the full feature set, documentation and support, use the upstream repository.
+> - Main differences from upstream v3.8.51:
+>   - Codex: per-conversation `session_id` / `prompt_cache_key`, capacity-429 isolation, close stream on terminal Responses events.
+>   - Streaming: failover when a buffered stream is cut, keep tool calls cut mid-arguments, replay empty turns, count a finished `image_generation_call` as stream content.
+>   - Combos: wait out a transiently empty weighted pool instead of returning 404; pinned connections stay pinned across rotation.
+>   - Antigravity: 429 budget per request, updated IDE version floors.
+>   - Security ports: key scope for `count_tokens` and Vision Bridge, secret masking in request logs, owner-only DB file permissions.
+>   - Per-connection `timeoutMs` honoured for non-streaming body reads; usage-analytics response cache.
+
 <div align="center">
 
 <img src="./docs/screenshots/MainOmniRoute.png" alt="OmniRoute Dashboard" width="820"/>
