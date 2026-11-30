@@ -14,10 +14,12 @@ import {
   getActiveAntigravityRefusal,
   getAntigravity429AttemptBudget,
   isAntigravityRefusalReplay,
+  isAntigravityRequestRefusal,
   rememberAntigravity429Refusal,
   resetAntigravity429GuardForTests,
   usesAntigravity429Budget,
 } from "../../open-sse/services/antigravity429Guard.ts";
+import { checkFallbackError } from "../../open-sse/services/accountFallback.ts";
 
 test.afterEach(() => {
   resetAntigravity429GuardForTests();
@@ -126,4 +128,29 @@ test("only the providers served by AntigravityExecutor use the budget", () => {
   assert.equal(usesAntigravity429Budget("antigravity"), true);
   assert.equal(usesAntigravity429Budget("gemini"), false);
   assert.equal(usesAntigravity429Budget(null), false);
+});
+
+test("a detail-free Antigravity 429/409 is request-scoped only for the antigravity executor", () => {
+  const code = "antigravity_request_refused";
+  assert.equal(isAntigravityRequestRefusal("agy", 429, code), true);
+  assert.equal(isAntigravityRequestRefusal("antigravity", 409, code), true);
+  assert.equal(isAntigravityRequestRefusal("agy", 503, code), false);
+  assert.equal(isAntigravityRequestRefusal("gemini", 429, code), false);
+  assert.equal(isAntigravityRequestRefusal("agy", 429, "rate_limit_exceeded"), false);
+});
+
+test("checkFallbackError neither cools nor trips the breaker on a detail-free Antigravity 429", () => {
+  const decision = checkFallbackError(
+    429,
+    "Resource has been exhausted (e.g. check quota).",
+    0,
+    null,
+    "agy",
+    null,
+    null,
+    { code: "antigravity_request_refused" }
+  );
+  assert.equal(decision.shouldFallback, false);
+  assert.equal(decision.cooldownMs, 0);
+  assert.equal(decision.skipProviderBreaker, true);
 });

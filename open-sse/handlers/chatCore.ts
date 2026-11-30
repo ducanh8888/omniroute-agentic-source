@@ -6,6 +6,9 @@ import {
   injectMemoryAndSkills,
   mergeInjectedFallbackOwnerNames,
 } from "./chatCore/memorySkillsInjection.ts";
+import { isAntigravityRequestRefusal } from "../services/antigravity429Guard.ts";
+import { isAntigravityVerificationChallenge } from "../services/antigravityVerification.ts";
+import { pauseAntigravityConnectionForVerification } from "./chatCore/antigravityVerificationState.ts";
 import { resolveChatCoreRequestSetup } from "./chatCore/requestSetup.ts";
 import {
   normalizeOpenAICompatibleTools,
@@ -247,7 +250,11 @@ import {
   resolveResilienceSettings,
   isStreamRecoveryExplicitlyConfigured,
 } from "@/lib/resilience/settings";
-import { classifyProviderError, PROVIDER_ERROR_TYPES } from "../services/errorClassifier.ts";
+import {
+  classifyProviderError,
+  isAntigravityAccountVerificationRequired,
+  PROVIDER_ERROR_TYPES,
+} from "../services/errorClassifier.ts";
 import { isOpencodeFreeTierRefusalForProvider } from "../executors/opencodeGeoBlock.ts";
 import { noteOpencodeFreeTierSkip } from "../services/opencodeFreeTierSkip.ts";
 import { updateProviderConnection, getProviderConnectionById } from "@/lib/db/providers";
@@ -3844,6 +3851,7 @@ async function handleChatCoreInner({
     upstreamErrorBody,
     retryAfterMs,
     targetModel,
+    errorCode,
   }: {
     statusCode: number;
     message: string;
@@ -3851,7 +3859,29 @@ async function handleChatCoreInner({
     upstreamErrorBody?: unknown;
     retryAfterMs?: number | null;
     targetModel: string;
+    errorCode?: unknown;
   }) => {
+    // A detail-free Antigravity 429/409 is request-scoped: no model lock, no cooldown.
+    const code =
+      errorCode ?? (upstreamErrorBody as { error?: { code?: unknown } } | null)?.error?.code;
+    if (isAntigravityRequestRefusal(provider, statusCode, code)) return;
+    // A verification challenge pauses the connection; it is never a ban (the structured
+    // VALIDATION_REQUIRED reason is not in `message`, which would classify as FORBIDDEN).
+    if (
+      isAntigravityVerificationChallenge(provider, statusCode, code) ||
+      (statusCode === 403 &&
+        isAntigravityAccountVerificationRequired(provider, upstreamErrorBody, message))
+    ) {
+      const verificationConnectionId = getCurrentConnectionId() || connectionId;
+      if (verificationConnectionId) {
+        await pauseAntigravityConnectionForVerification({
+          connectionId: verificationConnectionId,
+          statusCode,
+        });
+      }
+      return;
+    }
+
     let errorType = classifyProviderError(statusCode, message, provider);
     if (statusCode === 429 && isModelScope()) {
       const decision = classifyModelScope429(message, normalizeHeaders(headers));
@@ -4796,6 +4826,7 @@ async function handleChatCoreInner({
         upstreamErrorBody,
         retryAfterMs,
         targetModel: currentModel,
+        errorCode: upstreamErrorCode,
       });
 
       appendRequestLog({
@@ -5202,6 +5233,7 @@ async function handleChatCoreInner({
             upstreamErrorBody: errUpstreamBody,
             retryAfterMs: err.retryAfterMs ?? null,
             targetModel: currentModel,
+            errorCode: err.errorCode,
           });
         }
 

@@ -544,7 +544,12 @@ async function buildUpstreamErrorResult(
     .clone()
     .text()
     .catch(() => "");
-  const errorBody = buildAntigravityUpstreamError(response.status, response.statusText, rawBody);
+  const errorBody = buildAntigravityUpstreamError(
+    response.status,
+    response.statusText,
+    rawBody,
+    response.headers
+  );
   return {
     response: new Response(JSON.stringify(errorBody), {
       status: response.status,

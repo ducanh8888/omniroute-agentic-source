@@ -54,6 +54,11 @@ import {
   type StreamFailurePayload,
 } from "./streamErrorFormat.ts";
 import { createStreamFailureAborter } from "./streamFailureBoundary.ts";
+import {
+  chargeRetained,
+  isRetainedBudgetExceeded,
+  RETAINED_BUDGET_EXCEEDED_MESSAGE,
+} from "./streamRetainedBudget.ts";
 import { createReasoningStreamObserver } from "./responsesReasoningObservation.ts";
 import { recordToolLatency } from "../services/toolLatencyTracker.ts";
 import { extractToolSchemaMap } from "../translator/response/openai-responses/toolSchemas.ts";
@@ -840,6 +845,8 @@ export function createSSEStream(options: StreamOptions = {}) {
   let passthroughSawFinishReason = false;
   /** Passthrough: accumulate tool_calls deltas for call log responseBody */
   const passthroughToolCalls = new Map<string, ToolCall>();
+  // Retained-size budget owner for the passthrough tool-call log above.
+  const passthroughRetained = {};
   let passthroughToolCallSeq = 0;
   const allowedToolNames = extractAllowedToolNames(body);
   let skipPassthroughEvent = false;
@@ -1354,6 +1361,25 @@ export function createSSEStream(options: StreamOptions = {}) {
       notifyComplete: true,
     });
     return true;
+  };
+
+  // Translators (or the passthrough tool-call log) refused to keep more text for this stream:
+  // emit one invalid_sse_payload error frame in the client format, then end the stream.
+  const abortRetainedBudget = (controller: TransformStreamDefaultController<Uint8Array>) => {
+    const failure: StreamFailurePayload = {
+      status: 502,
+      message: RETAINED_BUDGET_EXCEEDED_MESSAGE,
+      code: "invalid_sse_payload",
+      type: "server_error",
+    };
+    const output = formatTranslatedStreamError({ error: failure }, sourceFormat);
+    reqLogger?.appendConvertedChunk?.(output);
+    forward(controller, encoder.encode(output));
+    upstreamErrorForwarded = true;
+    doneSent = true;
+    abortStreamFailure(controller, failure, RETAINED_BUDGET_EXCEEDED_MESSAGE, {
+      notifyComplete: true,
+    });
   };
 
   return new TransformStream(
@@ -2111,6 +2137,11 @@ export function createSSEStream(options: StreamOptions = {}) {
                       const existing = passthroughToolCalls.get(key);
                       const deltaArgs =
                         typeof tc?.function?.arguments === "string" ? tc.function.arguments : "";
+                      const nameLength =
+                        typeof tc?.function?.name === "string" ? tc.function.name.length : 0;
+                      if (!chargeRetained(passthroughRetained, deltaArgs.length + nameLength)) {
+                        return abortRetainedBudget(controller);
+                      }
                       if (!existing) {
                         passthroughToolCalls.set(key, {
                           id: tc?.id != null ? String(tc.id) : null,
@@ -2492,6 +2523,7 @@ export function createSSEStream(options: StreamOptions = {}) {
 
           // Translate: targetFormat -> openai -> sourceFormat
           const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
+          if (isRetainedBudgetExceeded(state)) return abortRetainedBudget(controller);
 
           // Log OpenAI intermediate chunks (if available)
           for (const item of getOpenAIIntermediateChunks(translated)) {
@@ -2969,6 +3001,8 @@ export function createSSEStream(options: StreamOptions = {}) {
               }
             }
           }
+
+          if (isRetainedBudgetExceeded(state)) return abortRetainedBudget(controller);
 
           if (state?.upstreamError) {
             const err = state.upstreamError;

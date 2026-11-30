@@ -23,6 +23,7 @@ import {
 } from "../config/providerErrorRules.ts";
 import * as rot from "./rotationConfig.ts";
 import { isRegistryPassthroughProvider } from "./passthroughRegistry.ts";
+import { isAntigravityRequestRefusal } from "./antigravity429Guard.ts";
 import { getProviderCategory, isLocalProvider } from "../config/providerRegistry.ts";
 import {
   DEFAULT_RESILIENCE_SETTINGS,
@@ -1719,6 +1720,12 @@ export function checkFallbackError(
       reason: EXECUTOR_CONTRACT_VIOLATION_CODE,
       skipProviderBreaker: true,
     };
+  }
+
+  // An Antigravity 429/409 without quota evidence is a refusal of this request (or
+  // transient throttling), not a verdict on the account: no cooldown, no breaker.
+  if (isAntigravityRequestRefusal(provider, status, structuredError?.code)) {
+    return { shouldFallback: false, cooldownMs: 0, skipProviderBreaker: true };
   }
 
   const previousResponseBindingMiss =

@@ -38,12 +38,30 @@ const REFUSAL_MEMORY_MAX_ENTRIES = 500;
 
 /** Marker the chat handler matches to tell a local replay refusal from an upstream 429. */
 export const ANTIGRAVITY_REFUSAL_REPLAY_MARKER = "OmniRoute is not resending it to Antigravity";
+/** error.code for an upstream 429/409 without quota evidence (antigravityUpstreamError.ts). */
+export const ANTIGRAVITY_REQUEST_REFUSAL_CODE = "antigravity_request_refused";
 
 /** Providers served by AntigravityExecutor, which applies its own bounded 429 retry. */
 const ANTIGRAVITY_EXECUTOR_PROVIDERS: ReadonlySet<string> = new Set(["antigravity", "agy"]);
 
 export function usesAntigravity429Budget(provider: string | null | undefined): boolean {
   return typeof provider === "string" && ANTIGRAVITY_EXECUTOR_PROVIDERS.has(provider);
+}
+
+/**
+ * An upstream Antigravity 429/409 carrying no quota/reset evidence: transient throttling
+ * or a refusal of this request, never a reason to cool the account or lock the model.
+ */
+export function isAntigravityRequestRefusal(
+  provider: string | null | undefined,
+  status: number,
+  code: unknown
+): boolean {
+  return (
+    code === ANTIGRAVITY_REQUEST_REFUSAL_CODE &&
+    (status === 429 || status === 409) &&
+    usesAntigravity429Budget(provider)
+  );
 }
 
 /** `ANTIGRAVITY_MAX_429_ATTEMPTS`: upstream 429s tolerated per request (1..12, default 2). */

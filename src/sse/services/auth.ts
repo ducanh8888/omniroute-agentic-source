@@ -67,6 +67,8 @@ import {
 import { markQuotaPreflightAccountUnavailable } from "./quotaPreflightUnavailable.ts";
 import { buildNoAuthModelCooldown } from "./noAuthModelCooldown.ts";
 import { getCreditsMode } from "@omniroute/open-sse/services/antigravityCredits.ts";
+import { isAntigravityRequestRefusal } from "@omniroute/open-sse/services/antigravity429Guard.ts";
+import { isAntigravityVerificationChallenge } from "@omniroute/open-sse/services/antigravityVerification.ts";
 import { preferAntigravityConnectionsWithStoredProject } from "@omniroute/open-sse/services/antigravityProjectPersistence.ts";
 import {
   isAccountUnavailable,
@@ -111,6 +113,7 @@ import {
 import { syncHealthFromDB, type KeyHealth } from "@omniroute/open-sse/services/apiKeyRotator.ts";
 import {
   classifyProviderError,
+  isAntigravityAccountVerificationRequired,
   PROVIDER_ERROR_TYPES,
 } from "@omniroute/open-sse/services/errorClassifier.ts";
 import { resolveTerminalConnectionStatus } from "./authTerminalStatus.ts";
@@ -2660,11 +2663,13 @@ export function buildExhaustionOptions(
     /** Caller is the combo engine — it records its own model-level lockouts. */
     isCombo?: boolean;
     headers?: Headers | Record<string, string> | null;
+    structuredError?: { code?: string | null; type?: string | null } | null;
   } = {}
 ): {
   persistUnavailableState?: boolean;
   isCombo?: boolean;
   headers?: Headers | Record<string, string> | null;
+  structuredError?: { code?: string | null; type?: string | null } | null;
   correlationId: string | null;
 } {
   return { ...rest, correlationId };
@@ -2684,8 +2689,15 @@ export async function markAccountUnavailable(
     isCombo?: boolean;
     headers?: Headers | Record<string, string> | null;
     correlationId?: string | null;
+    /** Sanitized client-facing error code/type of the failed attempt, when known. */
+    structuredError?: { code?: string | null; type?: string | null } | null;
   } = {}
 ) {
+  // An Antigravity 429/409 without quota evidence is request-scoped: leave the
+  // connection and its models eligible (antigravity429Guard.ts).
+  if (isAntigravityRequestRefusal(provider, status, options.structuredError?.code))
+    return { shouldFallback: false, cooldownMs: 0 };
+
   const currentMutex = markMutexes.get(connectionId) || Promise.resolve();
   let resolveMutex: (() => void) | undefined;
   markMutexes.set(
@@ -2727,6 +2739,18 @@ export async function markAccountUnavailable(
         "AUTH",
         `${connectionId.slice(0, 8)} terminal status=${conn.testStatus}, skipping cooldown overwrite`
       );
+      return { shouldFallback: true, cooldownMs: 0 };
+    }
+
+    // Antigravity verification challenge: pause the connection (recoverable, never a ban)
+    // and let the caller move on to a sibling account or the next combo target.
+    if (
+      isAntigravityVerificationChallenge(provider, status, options.structuredError?.code) ||
+      (status === 403 && isAntigravityAccountVerificationRequired(provider, errorText))
+    ) {
+      const { pauseAntigravityConnectionForVerification } =
+        await import("@omniroute/open-sse/handlers/chatCore/antigravityVerificationState.ts");
+      await pauseAntigravityConnectionForVerification({ connectionId, statusCode: status });
       return { shouldFallback: true, cooldownMs: 0 };
     }
 

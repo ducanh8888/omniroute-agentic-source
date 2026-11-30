@@ -608,7 +608,7 @@ export function openaiToClaudeResponse(chunk, state) {
           // Always buffer the raw stream so shimmed tools can re-emit a
           // corrected JSON at stop time.
           const existingArgs = toolInfo.argBuffer || "";
-          const nextArgs = appendToolCallArgumentDelta(existingArgs, tc.function.arguments);
+          const nextArgs = appendToolCallArgumentDelta(existingArgs, tc.function.arguments, state);
           let deltaStr = nextArgs.slice(existingArgs.length);
           toolInfo.argBuffer = nextArgs;
 

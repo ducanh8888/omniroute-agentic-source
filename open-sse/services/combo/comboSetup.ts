@@ -15,7 +15,7 @@ import {
   resolveUniversalHandoffConfig,
   SKIP_UNIVERSAL_HANDOFF_FLAG,
 } from "../contextHandoff.ts";
-import { getLastSessionModel } from "../../../src/lib/db/contextHandoffs.ts";
+import { getLastSessionModelUsage } from "../../../src/lib/db/contextHandoffs.ts";
 import { applyComboAgentMiddleware } from "../comboAgentMiddleware.ts";
 import { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } from "../comboConfig.ts";
 import { resolveResilienceSettings } from "../../../src/lib/resilience/settings";
@@ -30,6 +30,8 @@ export interface ComboSetup {
   universalHandoffConfig: ReturnType<typeof resolveUniversalHandoffConfig>;
   effectiveSessionId: string | null;
   pinnedModel: string | null;
+  pinnedModelUsedAtMs: number | null;
+  pinnedModelSinceMs: number | null;
   clientRequestedStream: boolean;
   config: ReturnType<typeof resolveComboSetupConfig>;
   comboTargetTimeoutMs: number;
@@ -53,25 +55,32 @@ export interface ComboSetup {
 function resolveContextCachePin(ctx: ComboContext): {
   effectiveSessionId: string | null;
   pinnedModel: string | null;
+  pinnedModelUsedAtMs: number | null;
+  pinnedModelSinceMs: number | null;
 } {
   const { combo, relayOptions, log } = ctx;
   const effectiveSessionId: string | null = combo.context_cache_protection
     ? (relayOptions?.sessionId ?? deriveComboSessionKey(ctx.body))
     : null;
   let pinnedModel: string | null = null;
+  let pinnedModelUsedAtMs: number | null = null;
+  let pinnedModelSinceMs: number | null = null;
   if (
     combo.context_cache_protection &&
     effectiveSessionId &&
     !(ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const pinned = getLastSessionModel(effectiveSessionId, combo.name);
+    const usage = getLastSessionModelUsage(effectiveSessionId, combo.name);
+    const pinned = usage?.modelStr ?? null;
     if (pinned) {
       ctx.body = { ...ctx.body, model: pinned };
       pinnedModel = pinned;
+      pinnedModelUsedAtMs = usage?.usedAtMs ?? null;
+      pinnedModelSinceMs = usage?.sinceMs ?? null;
       log.info("COMBO", `[#401] Context cache: pinned model=${pinned} (server-side)`);
     }
   }
-  return { effectiveSessionId, pinnedModel };
+  return { effectiveSessionId, pinnedModel, pinnedModelUsedAtMs, pinnedModelSinceMs };
 }
 
 export function phaseComboSetup(ctx: ComboContext): ComboSetup {
@@ -92,7 +101,8 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
   );
 
   // Server-side context cache pinning (rewrites ctx.body when a model is pinned).
-  const { effectiveSessionId, pinnedModel } = resolveContextCachePin(ctx);
+  const { effectiveSessionId, pinnedModel, pinnedModelUsedAtMs, pinnedModelSinceMs } =
+    resolveContextCachePin(ctx);
 
   // ── Combo Agent Middleware (#399 + #401) ────────────────────────────────
   // Apply system_message override, tool_filter_regex.
@@ -124,6 +134,8 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     universalHandoffConfig,
     effectiveSessionId,
     pinnedModel,
+    pinnedModelUsedAtMs,
+    pinnedModelSinceMs,
     clientRequestedStream,
     config,
     comboTargetTimeoutMs,

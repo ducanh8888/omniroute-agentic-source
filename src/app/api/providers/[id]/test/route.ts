@@ -30,6 +30,8 @@ import { testCodexAppServerConnection, makeDiagnosis } from "./codexAppServerHea
 import { recoverKeyHealth } from "@omniroute/open-sse/services/apiKeyRotator.ts";
 import { lockModelIfPerModelQuota } from "@omniroute/open-sse/services/accountFallback.ts";
 import { shouldClearErrorStateOnValidProbe } from "@/lib/usage/providerLimits";
+import { isCredentialProbeInconclusive } from "@/lib/credentialHealth/probePolicy";
+import { isAntigravityVerificationPause } from "@omniroute/open-sse/services/antigravityVerification.ts";
 import { isConnectionUnavailableToAuxiliaryActivity } from "@/lib/exclusiveLeaseIsolation";
 import { buildApiKeyConnectionTestResult } from "./apiKeyTestResult";
 import { classifyOAuthProbeInconclusive, OAUTH_TEST_CONFIG } from "./oauthTestConfig";
@@ -1103,10 +1105,17 @@ export async function testSingleConnection(
   // maybeClearRecoveredQuotaState: a future rateLimitedUntil is the 429 handler's
   // hard statement and no poller may overrule it. Once it elapses, the next probe
   // clears it normally.
-  const clearErrorState = shouldClearErrorStateOnValidProbe(
-    connection as { rateLimitedUntil?: string | null },
-    result.valid
-  );
+  // Exception: the Antigravity verification pause is lifted by a conclusive passing model
+  // probe — that probe is exactly what was refused while the account awaited verification.
+  const clearErrorState =
+    shouldClearErrorStateOnValidProbe(
+      connection as { rateLimitedUntil?: string | null },
+      result.valid
+    ) ||
+    (result.valid &&
+      !isCredentialProbeInconclusive(result) &&
+      (provider === "antigravity" || provider === "agy") &&
+      isAntigravityVerificationPause(connection as { lastErrorType?: unknown }));
   const lastErrorType = result.valid ? connection.lastErrorType : diagnosis.type;
 
   const updateData: Record<string, any> = {

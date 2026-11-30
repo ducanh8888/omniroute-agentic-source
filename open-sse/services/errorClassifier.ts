@@ -176,6 +176,24 @@ export function isAccountVerificationRequired(errorText: string): boolean {
   return ACCOUNT_VERIFICATION_REQUIRED_SIGNALS.some((sig) => lower.includes(sig));
 }
 
+/**
+ * Antigravity-family verification challenge: the `VALIDATION_REQUIRED` reason (often with a
+ * neutral "Permission denied" message) or the "verify your account" wording. A body that also
+ * carries a real deactivation/ToS-violation phrase stays terminal (isAccountDeactivated).
+ */
+export function isAntigravityAccountVerificationRequired(
+  provider: string | null | undefined,
+  body: unknown,
+  message = ""
+): boolean {
+  if (provider !== "antigravity" && provider !== "agy") return false;
+  const text = `${responseBodyToString(body)}\n${message}`;
+  return (
+    (/\bvalidation_required\b/i.test(text) || isAccountVerificationRequired(text)) &&
+    !isAccountDeactivated(text)
+  );
+}
+
 // Matches phrasing like `Model minimax-m3-free is not supported` or
 // `model "gpt-9" is not supported` — free-tier/aggregator providers name the
 // specific model in the sentence instead of using a fixed fragment like
@@ -484,7 +502,11 @@ export function classifyProviderError(
   if (statusCode === 403 && accountDeactivated) {
     return PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED;
   }
-  if (statusCode === 403 && isAccountVerificationRequired(bodyStr)) {
+  if (
+    statusCode === 403 &&
+    (isAccountVerificationRequired(bodyStr) ||
+      isAntigravityAccountVerificationRequired(provider, bodyStr))
+  ) {
     // Google Cloud Code / Antigravity answer `403 VALIDATION_REQUIRED` with
     // "Verify your account to continue". This is a TRANSIENT, operator-actionable
     // account-state prompt — not a permanent ban. Measured on a live deployment

@@ -166,6 +166,19 @@ type GeminiToolNameOptions = {
   supportsSignatureBypass?: boolean;
 };
 
+// Tiered Gemini 3.6/3.7/3.8 Flash models (including Antigravity's -tiered endpoint id
+// and its -low/-medium/-high tier ids) reject `thinkingLevel: "minimal"`; they accept
+// low, medium and high only. Floor a minimal request to low for them.
+const TIERED_GEMINI_FLASH_MODEL = /(?:^|\/)gemini-3\.[678]-flash(?:-(?:tiered|low|medium|high))?$/i;
+
+function floorGeminiFlashThinkingLevel(model: string, level: string): string {
+  return typeof level === "string" &&
+    level.trim().toLowerCase() === "minimal" &&
+    TIERED_GEMINI_FLASH_MODEL.test(model)
+    ? "low"
+    : level;
+}
+
 // Gemini 3.x replaced the numeric `thinkingBudget` with the string enum
 // `thinkingConfig.thinkingLevel` (low|medium|high). Extract an explicit level
 // from the incoming OpenAI-format body, honoring both the camelCase and
@@ -174,7 +187,7 @@ type GeminiToolNameOptions = {
 // Returns the trimmed non-empty level, or null when no level was supplied — an
 // empty/whitespace string is treated as "no level" so it can never disagree
 // with the extraction that later writes the field onto the request.
-function extractExplicitThinkingLevel(body: Record<string, unknown>): string | null {
+function extractExplicitThinkingLevel(body: Record<string, unknown>, model: string): string | null {
   const gc = body.generationConfig as Record<string, unknown> | undefined;
   const tc = gc?.thinkingConfig as Record<string, unknown> | undefined;
   const tcSnake = gc?.thinking_config as Record<string, unknown> | undefined;
@@ -185,7 +198,9 @@ function extractExplicitThinkingLevel(body: Record<string, unknown>): string | n
     body.thinking_level,
   ];
   for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim() !== "") return candidate.trim();
+    if (typeof candidate === "string" && candidate.trim() !== "") {
+      return floorGeminiFlashThinkingLevel(model, candidate.trim());
+    }
   }
   return null;
 }
@@ -208,7 +223,7 @@ function openaiToGeminiBase(
   // directly) makes the numeric budget injected below redundant — and Google's
   // 3.x migration guidance documents `thinkingBudget` as deprecated — so the
   // level wins and no budget is set. Only the string level is forwarded.
-  const explicitThinkingLevel = extractExplicitThinkingLevel(body);
+  const explicitThinkingLevel = extractExplicitThinkingLevel(body, model);
   const toolNameMap = new Map<string, string>();
   const sanitizeToolName = (name: string) =>
     sanitizeGeminiToolName(name, {
@@ -268,9 +283,9 @@ function openaiToGeminiBase(
         max: highBudget,
         xhigh: highBudget,
       };
+      const effort = floorGeminiFlashThinkingLevel(model, body.reasoning_effort as string);
       const budget =
-        budgetMap[body.reasoning_effort as string] ??
-        capThinkingBudget(model, getDefaultThinkingBudget(model) ?? 8192);
+        budgetMap[effort] ?? capThinkingBudget(model, getDefaultThinkingBudget(model) ?? 8192);
       // Always send thinkingConfig on this path — including for models with
       // thinkingBudgetCap:0 (e.g. gemini-3-flash), where the cap collapses the
       // requested budget down to 0. Omitting thinkingConfig entirely here regressed

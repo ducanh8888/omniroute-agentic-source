@@ -32,6 +32,7 @@ import { getImageModelEntry } from "@omniroute/open-sse/config/imageRegistry.ts"
 import { acceptHeaderForcesStream } from "@omniroute/open-sse/utils/aiSdkCompat.ts";
 import {
   isAntigravityRefusalReplay,
+  isAntigravityRequestRefusal,
   usesAntigravity429Budget,
 } from "@omniroute/open-sse/services/antigravity429Guard.ts";
 import { applyNoThinkingAlias } from "@omniroute/open-sse/utils/noThinkingAlias.ts";
@@ -2422,10 +2423,11 @@ async function handleSingleModelChat(
       }
       // A local answer to a re-send of a request Antigravity already refused is a verdict
       // on that request, not on the account: no cooldown, no exhaustion mark, no breaker.
-      const isRefusalReplay = isAntigravityRefusalReplay(
-        Number(result.status || 0),
-        String(result.error || "")
-      );
+      // An upstream Antigravity 429/409 without quota evidence gets the same treatment: it
+      // refuses (or briefly throttles) this request, it does not exhaust the account.
+      const isRefusalReplay =
+        isAntigravityRefusalReplay(Number(result.status || 0), String(result.error || "")) ||
+        isAntigravityRequestRefusal(provider, Number(result.status || 0), result.errorCode);
 
       // 6. Daily quota error check - must be executed before markAccountUnavailable
       // Check if it's a daily quota exhausted error (e.g., ModelScope/Kimi "today's quota for model")
@@ -2554,6 +2556,7 @@ async function handleSingleModelChat(
                 (failureKind === "rate_limit" || failureKind === "transient")
               ),
               isCombo,
+              structuredError: { code: result.errorCode ?? null },
               headers: result.response.headers,
             })
           );

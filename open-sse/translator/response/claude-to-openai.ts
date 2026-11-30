@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { initThinkState, applyThinkTag, flushThinkBuffer } from "../../utils/thinkTagParser.ts";
+import { chargeRetained } from "../../utils/streamRetainedBudget.ts";
 
 type OpenAIUsage = {
   prompt_tokens: number;
@@ -150,7 +151,7 @@ export function claudeToOpenAIResponse(chunk, state) {
         results.push(createChunk(state, { reasoning_content: delta.thinking }));
       } else if (delta?.type === "input_json_delta" && delta.partial_json) {
         const toolCall = state.toolCalls.get(chunk.index);
-        if (toolCall) {
+        if (toolCall && chargeRetained(state, delta.partial_json.length)) {
           toolCall.function.arguments += delta.partial_json;
           results.push(
             createChunk(state, {

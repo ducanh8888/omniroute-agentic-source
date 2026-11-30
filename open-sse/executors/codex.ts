@@ -78,6 +78,7 @@ import {
 } from "./codex/reasoningReplayRejection.ts";
 import { resolveAppServerConfig } from "./codex/appServerConfig.ts";
 import { getResponsesSubpath } from "./codex/responsesSubpath.ts";
+import { inlineCodexRemoteImages } from "./codex/remoteImages.ts";
 import { CodexAppServerExecutor } from "./codex-app-server.ts";
 // Re-exported for external importers (tests + provider services).
 export { isCodexFreePlan, normalizeCodexTools } from "./codex/tools.ts";
@@ -888,6 +889,23 @@ export class CodexExecutor extends BaseExecutor {
         });
       }
       return this.appServer.execute(nextInput);
+    }
+
+    // Codex rejects remote image URLs: inline them as data URIs through the guarded
+    // (public-only, size/time-bounded) fetch. A refused or failed fetch is a client error.
+    try {
+      nextInput.body = await inlineCodexRemoteImages(nextInput.body, nextInput.signal);
+    } catch (error) {
+      if (nextInput.signal?.aborted) throw error;
+      return {
+        response: errorResponse(
+          HTTP_STATUS.BAD_REQUEST,
+          "Could not fetch the public image URL in a Codex input_image."
+        ),
+        url: "",
+        headers: {},
+        transformedBody: null,
+      };
     }
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {

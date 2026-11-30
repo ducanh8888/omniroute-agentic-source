@@ -59,20 +59,24 @@ async function seedAgyConnection() {
   return (connection as { id: string }).id;
 }
 
-function stubCloudCode429() {
-  const counter = { upstream: 0 };
+function stubCloudCodeQuotaError(status = 429, details?: object[]) {
+  const counter = { upstream: 0, generations: 0 };
   globalThis.fetch = async (url) => {
-    if (String(url).includes("cloudcode-pa")) {
+    const requestUrl = String(url);
+    if (requestUrl.includes("cloudcode-pa")) {
       counter.upstream += 1;
+      if (requestUrl.includes(":streamGenerateContent") || requestUrl.includes(":generateContent"))
+        counter.generations += 1;
       return new Response(
         JSON.stringify({
           error: {
-            code: 429,
+            code: status,
             message: "Resource has been exhausted (e.g. check quota).",
             status: "RESOURCE_EXHAUSTED",
+            details,
           },
         }),
-        { status: 429, headers: { "Content-Type": "application/json" } }
+        { status, headers: { "Content-Type": "application/json" } }
       );
     }
     return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });
@@ -88,7 +92,7 @@ const chatBody = {
 
 test("an Antigravity 429 is returned once, not restarted by the cooldown-aware retry", async () => {
   await seedAgyConnection();
-  const counter = stubCloudCode429();
+  const counter = stubCloudCodeQuotaError();
 
   const startedAt = Date.now();
   const response = await handleChat(buildRequest({ body: chatBody }));
@@ -107,18 +111,11 @@ test("an Antigravity 429 is returned once, not restarted by the cooldown-aware r
 
 test("a re-send of the refused request is answered locally and does not cool the connection", async () => {
   const connectionId = await seedAgyConnection();
-  const counter = stubCloudCode429();
+  const counter = stubCloudCodeQuotaError();
 
   const first = await handleChat(buildRequest({ body: chatBody }));
   assert.equal(first.status, 429);
   assert.equal(counter.upstream, 1);
-
-  // The genuine 429 cooled the model down as before; let that window pass.
-  clearAllModelLockouts();
-  await providersDb.updateProviderConnection(connectionId, {
-    rateLimitedUntil: null,
-    testStatus: "active",
-  });
 
   const resend = await handleChat(buildRequest({ body: chatBody }));
   const text = await resend.text();
@@ -136,4 +133,39 @@ test("a re-send of the refused request is answered locally and does not cool the
   } | null;
   const until = after?.rateLimitedUntil ? new Date(after.rateLimitedUntil).getTime() : 0;
   assert.ok(!(until > Date.now()), "the local verdict must not cool the connection down");
+});
+
+for (const status of [429, 409]) {
+  test(`Antigravity ${status} without quota evidence leaves the model and connection eligible`, async () => {
+    const connectionId = await seedAgyConnection();
+    const counter = stubCloudCodeQuotaError(status);
+
+    const response = await handleChat(buildRequest({ body: chatBody }));
+
+    assert.equal(response.status, status);
+    assert.equal(counter.generations, 1);
+    assert.equal(response.headers.get("retry-after"), null, "unexpected model cooldown");
+    const body = (await response.json()) as { error: { code: string } };
+    assert.equal(body.error.code, "antigravity_request_refused");
+    assert.equal(isModelLocked("agy", connectionId, MODEL), false);
+    assert.equal(providersDb.isConnectionRateLimited(connectionId), false);
+  });
+}
+
+test("Antigravity still locks the model when the same 429 includes a quota reset", async () => {
+  const connectionId = await seedAgyConnection();
+  stubCloudCodeQuotaError(429, [
+    {
+      "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+      reason: "QUOTA_EXHAUSTED",
+      domain: "cloudcode-pa.googleapis.com",
+      metadata: { quotaResetTimeStamp: new Date(Date.now() + 180_000).toISOString() },
+    },
+  ]);
+
+  const response = await handleChat(buildRequest({ body: chatBody }));
+
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get("retry-after")) > 0, "expected model cooldown");
+  assert.equal(providersDb.isConnectionRateLimited(connectionId), false);
 });
