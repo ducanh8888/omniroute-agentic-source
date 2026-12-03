@@ -35,8 +35,10 @@ import {
   resolveImageRouteModel,
   resolveImageModelPrefix,
   extractImageEditInputFromJson,
+  pickImageOutputOptions,
   validateCodexImageEditReferences,
 } from "@/lib/images/imageRouteModel";
+import { executeImageWithCredentialFallback } from "@/sse/services/imageCredentialRetry";
 import { isMicrosoftDesignerWebProviderRetiredError } from "@/shared/constants/designerWebRetirement";
 import { resolveProxyForConnection } from "@/lib/db/settings";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
@@ -102,6 +104,7 @@ interface EditInput {
   imageMime: string | null;
   images: Array<{ bytes: Buffer; mime: string }>;
   imageInputCount: number;
+  outputOptions: Record<string, string>;
 }
 
 const MAX_NON_CODEX_IMAGE_EDIT_REFERENCES = 1;
@@ -139,6 +142,7 @@ async function readMultipartImage(formData: FormData): Promise<EditInput> {
     imageMime: firstImage?.mime ?? null,
     images,
     imageInputCount: imageEntries.length,
+    outputOptions: pickImageOutputOptions((key) => formData.get(key)),
   };
 }
 
@@ -311,6 +315,7 @@ interface ImageEditContext {
   imageBytes: Buffer | null;
   imageMime: string | null;
   imageInputCount: number;
+  outputOptions: Record<string, string>;
   allowedConnections: string[] | null;
   request: Request;
 }
@@ -367,13 +372,18 @@ async function dispatchImageEditTarget(
   ctx: ImageEditContext
 ): Promise<ImageComboDispatchResult> {
   const { parsed, providerConfig, modelStr } = target;
-  const { prompt, size, responseFormat, images, imageBytes, imageMime, request } = ctx;
+  const { prompt, size, responseFormat, images, imageBytes, imageMime, request, outputOptions } =
+    ctx;
 
   // Built-in Codex — native Responses hosted tool for reference-image edits.
   if (providerConfig?.format === "codex-responses") {
     const modelEntry = getImageModelEntry(modelStr);
     if (!modelEntry || modelEntry.provider !== "codex" || modelEntry.model !== parsed.model) {
-      return { success: false, status: HTTP_STATUS.BAD_REQUEST, error: `Unsupported Codex image edit model: ${modelStr}` };
+      return {
+        success: false,
+        status: HTTP_STATUS.BAD_REQUEST,
+        error: `Unsupported Codex image edit model: ${modelStr}`,
+      };
     }
     const imageValidationError = validateCodexImageEditReferences(images);
     if (imageValidationError) {
@@ -409,6 +419,7 @@ async function dispatchImageEditTarget(
           prompt,
           size: size ?? undefined,
           response_format: responseFormat ?? undefined,
+          ...outputOptions,
         },
         referenceImages: images,
         credentials: credentials as never,
@@ -439,7 +450,11 @@ async function dispatchImageEditTarget(
   if (providerConfig?.format === "adobe-firefly-image") {
     const dataUrls = buildAdobeFireflyEditDataUrls(images, imageBytes, imageMime);
     if (dataUrls.length === 0) {
-      return { success: false, status: HTTP_STATUS.BAD_REQUEST, error: "Missing required field: image" };
+      return {
+        success: false,
+        status: HTTP_STATUS.BAD_REQUEST,
+        error: "Missing required field: image",
+      };
     }
     return (await handleAdobeFireflyImageGeneration({
       provider: parsed.provider,
@@ -602,8 +617,17 @@ async function postHandler(request: Request, _context?: unknown) {
     );
   }
 
-  const { prompt, model, size, responseFormat, imageBytes, imageMime, images, imageInputCount } =
-    input;
+  const {
+    prompt,
+    model,
+    size,
+    responseFormat,
+    imageBytes,
+    imageMime,
+    images,
+    imageInputCount,
+    outputOptions,
+  } = input;
   if (!prompt) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
   }
@@ -660,6 +684,7 @@ async function postHandler(request: Request, _context?: unknown) {
         imageBytes,
         imageMime,
         imageInputCount,
+        outputOptions,
         allowedConnections: comboAllowedConnections,
         request,
       });
@@ -726,7 +751,7 @@ async function postHandler(request: Request, _context?: unknown) {
       return errorResponse(HTTP_STATUS.BAD_REQUEST, imageValidationError);
     }
 
-    const credentials = await getProviderCredentialsWithQuotaPreflight(
+    let credentials = await getProviderCredentialsWithQuotaPreflight(
       parsed.provider,
       null,
       allowedConnections,
@@ -757,40 +782,56 @@ async function postHandler(request: Request, _context?: unknown) {
       );
     }
 
-    const connectionId =
-      typeof credentialDetails.connectionId === "string" ? credentialDetails.connectionId : null;
-    let proxyInfo = null;
-    if (connectionId) {
-      try {
-        proxyInfo = await resolveProxyForConnection(connectionId);
-      } catch {
-        log.debug("PROXY", `Failed to resolve proxy for image provider: ${parsed.provider}`);
-      }
-    }
+    // Same account rotation as generations: a usage limit, upstream 5xx or
+    // expired token on one Codex account moves the edit to the next account.
+    const execution = await executeImageWithCredentialFallback({
+      provider: parsed.provider,
+      requestedModel: resolvedModel,
+      credentials,
+      execute: async (attemptCredentials) => {
+        const attemptDetails = attemptCredentials as {
+          connectionId?: unknown;
+          providerSpecificData?: unknown;
+        };
+        const connectionId =
+          typeof attemptDetails.connectionId === "string" ? attemptDetails.connectionId : null;
+        let proxyInfo = null;
+        if (connectionId) {
+          try {
+            proxyInfo = await resolveProxyForConnection(connectionId);
+          } catch {
+            log.debug("PROXY", `Failed to resolve proxy for image provider: ${parsed.provider}`);
+          }
+        }
 
-    const editImage = () =>
-      handleCodexImageEdit({
-        provider: parsed.provider,
-        model: parsed.model,
-        providerConfig,
-        body: {
-          prompt,
-          size: size ?? undefined,
-          response_format: responseFormat ?? undefined,
-        },
-        referenceImages: images,
-        credentials,
-        log,
-        signal: request.signal,
-      });
+        const editImage = () =>
+          handleCodexImageEdit({
+            provider: parsed.provider,
+            model: parsed.model,
+            providerConfig,
+            body: {
+              prompt,
+              size: size ?? undefined,
+              response_format: responseFormat ?? undefined,
+              ...outputOptions,
+            },
+            referenceImages: images,
+            credentials: attemptCredentials,
+            log,
+            signal: request.signal,
+          });
 
-    const result = await (connectionId
-      ? runWithProxyContext(proxyInfo?.proxy || null, editImage).catch(() => ({
-          success: false as const,
-          status: HTTP_STATUS.SERVICE_UNAVAILABLE,
-          error: "Image edit proxy error",
-        }))
-      : editImage());
+        return connectionId
+          ? runWithProxyContext(proxyInfo?.proxy || null, editImage).catch(() => ({
+              success: false as const,
+              status: HTTP_STATUS.SERVICE_UNAVAILABLE,
+              error: "Image edit proxy error",
+            }))
+          : editImage();
+      },
+    });
+    credentials = execution.credentials;
+    const result = execution.result;
 
     if (result.success === true) {
       await clearRecoveredProviderState(credentials);

@@ -13,8 +13,15 @@ import { v1ImageGenerationSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
 import { runWithCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
-import { executeImageWithCredentialFallback } from "@/sse/services/imageCredentialRetry";
+import {
+  executeImageWithCredentialFallback,
+  executeImageFanOutAcrossAccounts,
+} from "@/sse/services/imageCredentialRetry";
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
+
+function requestedImageCount(n: unknown): number {
+  return Number.isInteger(n) && (n as number) > 1 ? (n as number) : 1;
+}
 
 /**
  * Handle CORS preflight
@@ -97,17 +104,23 @@ export async function POST(request, { params }) {
     );
   }
 
-  const execution = await executeImageWithCredentialFallback({
+  // Codex returns one image per call; spread n>1 across accounts.
+  const fanOutCount = rawProvider === "codex" ? requestedImageCount(body.n) : 1;
+  const attemptBody = fanOutCount > 1 ? { ...body, n: 1 } : body;
+  const execution = await (
+    fanOutCount > 1 ? executeImageFanOutAcrossAccounts : executeImageWithCredentialFallback
+  )({
     provider: rawProvider,
     requestedModel,
     credentials,
+    count: fanOutCount,
     execute: (attemptCredentials) =>
       runWithCallLogApiKeyContext(
         {
           apiKeyId: policy.apiKeyInfo?.id ?? null,
           apiKeyName: policy.apiKeyInfo?.name ?? null,
         },
-        () => handleImageGeneration({ body, credentials: attemptCredentials, log })
+        () => handleImageGeneration({ body: attemptBody, credentials: attemptCredentials, log })
       ),
   });
   credentials = execution.credentials;

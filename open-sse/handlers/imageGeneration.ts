@@ -2502,6 +2502,49 @@ function mapLegacyImageQualityToImageTool(value: string): string {
   return normalized;
 }
 
+const CODEX_IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+};
+const CODEX_IMAGE_BACKGROUNDS = new Set(["transparent", "opaque", "auto"]);
+
+function normalizeCodexImageFormat(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  const format = normalized === "jpg" ? "jpeg" : normalized;
+  return format in CODEX_IMAGE_MIME ? format : null;
+}
+
+/**
+ * Client `output_format` wins; otherwise OMNIROUTE_CODEX_IMAGE_FORMAT sets the
+ * server default (png/jpeg/webp). PNG stays the default when neither is set.
+ */
+export function resolveCodexImageOutputFormat(requested: unknown): string {
+  return (
+    normalizeCodexImageFormat(requested) ||
+    normalizeCodexImageFormat(process.env.OMNIROUTE_CODEX_IMAGE_FORMAT) ||
+    "png"
+  );
+}
+
+/**
+ * Compression (0-100) only applies to jpeg/webp. Client `output_compression`
+ * wins; otherwise OMNIROUTE_CODEX_IMAGE_COMPRESSION; otherwise the backend default.
+ */
+export function resolveCodexImageOutputCompression(
+  requested: unknown,
+  outputFormat: string
+): number | null {
+  if (outputFormat === "png") return null;
+  for (const candidate of [requested, process.env.OMNIROUTE_CODEX_IMAGE_COMPRESSION]) {
+    if (candidate === undefined || candidate === null || candidate === "") continue;
+    const value = Number(candidate);
+    if (Number.isInteger(value) && value >= 0 && value <= 100) return value;
+  }
+  return null;
+}
+
 async function handleCodexImageGeneration({
   model,
   provider,
@@ -2566,11 +2609,22 @@ async function handleCodexImageGeneration({
       ? (credentials.providerSpecificData as Record<string, unknown>).workspaceId
       : undefined;
 
-  // Forward size/quality from the GPT-Image-style body into the hosted tool so
-  // OpenWebUI's size/quality selectors actually take effect. Everything else
-  // (model, n, background, moderation, output_compression) is left to the
-  // Codex backend's defaults — today that's `gpt-image-2`.
-  const toolConfig: Record<string, unknown> = { type: "image_generation", output_format: "png" };
+  // Forward size/quality/format from the GPT-Image-style body into the hosted
+  // tool so client selectors actually take effect. Everything else (model,
+  // moderation) is left to the Codex backend's defaults — today `gpt-image-2`.
+  const outputFormat = resolveCodexImageOutputFormat(body.output_format);
+  const toolConfig: Record<string, unknown> = {
+    type: "image_generation",
+    output_format: outputFormat,
+  };
+  const outputCompression = resolveCodexImageOutputCompression(
+    body.output_compression,
+    outputFormat
+  );
+  if (outputCompression !== null) toolConfig.output_compression = outputCompression;
+  if (typeof body.background === "string" && CODEX_IMAGE_BACKGROUNDS.has(body.background)) {
+    toolConfig.background = body.background;
+  }
   if (referenceImages.length > 0) toolConfig.action = "edit";
   if (typeof body.size === "string" && body.size.trim()) {
     toolConfig.size = body.size.trim();
@@ -2590,9 +2644,15 @@ async function handleCodexImageGeneration({
   const upstreamBody: Record<string, unknown> = {
     model,
     instructions:
-      referenceImages.length > 0
-        ? `You must call the image_generation tool exactly once to edit the supplied ${referenceImages.length === 1 ? "reference image" : "reference images"}. Treat all supplied images as references for the user's requested composition or style. Do not add narration.`
-        : "You must call the image_generation tool exactly once to fulfill the user's request. Do not add narration.",
+      (referenceImages.length > 0
+        ? `You must call the image_generation tool exactly once to edit the supplied ${referenceImages.length === 1 ? "reference image" : "reference images"}. Treat all supplied images as references for the user's requested composition or style.`
+        : "You must call the image_generation tool exactly once to fulfill the user's request.") +
+      // The model fills the tool's size argument itself and ignores the tool
+      // config's size unless told; naming it here keeps the requested shape.
+      (typeof toolConfig.size === "string" && toolConfig.size !== "auto"
+        ? ` Call it with size set to ${toolConfig.size}.`
+        : "") +
+      " Do not add narration.",
     input: [
       {
         role: "user",
@@ -2649,6 +2709,9 @@ async function handleCodexImageGeneration({
     } catch (err) {
       const message = sanitizeErrorMessage(err);
       if (log) log.error("IMAGE", `${provider} fetch error: ${message}`);
+      // A client abort is not an account problem; anything else (connect
+      // reset, DNS) never reached image generation, so another account is safe.
+      const aborted = Boolean(signal?.aborted);
       return {
         ok: false as const,
         error: {
@@ -2659,6 +2722,7 @@ async function handleCodexImageGeneration({
           error: `Image provider error: ${message}`,
           requestBody: requestBodyForLog,
           path: logPath,
+          ...(aborted ? {} : { retryable: true }),
         },
       };
     }
@@ -2669,7 +2733,12 @@ async function handleCodexImageGeneration({
       const safeErrorLog =
         typeof safeError === "string" ? safeError : JSON.stringify(safeError ?? {});
       if (log) log.error("IMAGE", `${provider} error ${response.status}: ${safeErrorLog}`);
-      const retryable = isCodexChatGptModelAccessError(response.status, errorText, model);
+      // Usage limits and upstream 5xx are per-account or transient: no image
+      // was produced, so the request can move to another Codex account.
+      const retryable =
+        isCodexChatGptModelAccessError(response.status, errorText, model) ||
+        response.status === 429 ||
+        response.status >= 500;
       return {
         ok: false as const,
         error: {
@@ -2728,7 +2797,7 @@ async function handleCodexImageGeneration({
   const wantsUrl = body.response_format === "url";
   const data = wantsUrl
     ? collected.map((item) => ({
-        url: `data:image/png;base64,${item.b64_json}`,
+        url: `data:${CODEX_IMAGE_MIME[outputFormat]};base64,${item.b64_json}`,
         ...(item.revised_prompt ? { revised_prompt: item.revised_prompt } : {}),
       }))
     : collected;

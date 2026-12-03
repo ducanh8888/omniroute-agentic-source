@@ -1,6 +1,8 @@
 import { classify429 } from "@omniroute/open-sse/services/antigravity429Engine.ts";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
 
+import { runWithCallLogConnectionContext } from "@/lib/usage/callLogApiKeyContext";
+
 import { getProviderCredentialsWithQuotaPreflight } from "./auth";
 import { checkAndRefreshToken } from "./tokenRefresh";
 import * as log from "../utils/logger";
@@ -133,7 +135,10 @@ export async function executeImageWithCredentialFallback({
     }
 
     lastCredentials = currentCredentials;
-    lastResult = await execute(currentCredentials);
+    const attemptCredentials = currentCredentials;
+    lastResult = await runWithCallLogConnectionContext(connectionIdOf(attemptCredentials), () =>
+      execute(attemptCredentials)
+    );
     const shouldTryAnotherAccount =
       Number(lastResult.status) === 401 ||
       lastResult.retryable === true ||
@@ -159,6 +164,82 @@ export async function executeImageWithCredentialFallback({
       success: false,
       status: 401,
       error: "Authentication failed for all eligible image-provider accounts",
+    },
+  };
+}
+
+interface ImageFanOutOptions extends ImageCredentialRetryOptions {
+  count: number;
+}
+
+/**
+ * Run `count` single-image requests, starting each one on a different account
+ * when enough accounts are eligible, so one account's quota does not carry the
+ * whole batch. Each slot keeps its own credential fallback. Slots that fail are
+ * dropped when at least one succeeds; the first failure is returned otherwise.
+ */
+export async function executeImageFanOutAcrossAccounts({
+  provider,
+  requestedModel,
+  credentials,
+  execute,
+  count,
+  selectNextCredentials = defaultSelectNextCredentials,
+}: ImageFanOutOptions): Promise<ImageCredentialRetryResult> {
+  if (count <= 1 || !credentials || isCredentialSentinel(credentials)) {
+    return executeImageWithCredentialFallback({
+      provider,
+      requestedModel,
+      credentials,
+      execute,
+      selectNextCredentials,
+    });
+  }
+
+  const startCredentials: any[] = [credentials];
+  const used = new Set<string>();
+  const firstId = connectionIdOf(credentials);
+  if (firstId) used.add(firstId);
+  while (startCredentials.length < count) {
+    const next = await selectNextCredentials(provider, requestedModel, used);
+    const nextId = connectionIdOf(next);
+    if (!next || isCredentialSentinel(next) || !nextId || used.has(nextId)) break;
+    used.add(nextId);
+    startCredentials.push(next);
+  }
+
+  const slots = await Promise.all(
+    Array.from({ length: count }, (_, index) =>
+      executeImageWithCredentialFallback({
+        provider,
+        requestedModel,
+        credentials: startCredentials[index % startCredentials.length],
+        execute,
+        selectNextCredentials,
+      })
+    )
+  );
+
+  const succeeded = slots.filter((slot) => slot.result.success);
+  if (succeeded.length === 0) return slots[0];
+  if (succeeded.length < slots.length) {
+    log.warn("IMAGE", "Some fanned-out image requests failed; returning the successful ones", {
+      provider,
+      requested: count,
+      succeeded: succeeded.length,
+    });
+  }
+
+  const images = succeeded.flatMap((slot) => {
+    const data = (slot.result.data as { data?: unknown[] } | undefined)?.data;
+    return Array.isArray(data) ? data : [];
+  });
+  const first = succeeded[0];
+  return {
+    credentials: first.credentials,
+    result: {
+      ...first.result,
+      data: { ...(first.result.data as Record<string, unknown>), data: images },
     },
   };
 }

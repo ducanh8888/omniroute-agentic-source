@@ -113,6 +113,22 @@ interface ParsedImageEditInput {
   imageMime: string | null;
   images: Array<{ bytes: Buffer; mime: string }>;
   imageInputCount: number;
+  // GPT-Image output options (output_format / output_compression / background),
+  // forwarded to providers that honor them (Codex hosted image tool).
+  outputOptions: Record<string, string>;
+}
+
+const IMAGE_OUTPUT_OPTION_KEYS = ["output_format", "output_compression", "background"] as const;
+
+/** Collect GPT-Image output options from a JSON body or multipart form. */
+export function pickImageOutputOptions(get: (key: string) => unknown): Record<string, string> {
+  const options: Record<string, string> = {};
+  for (const key of IMAGE_OUTPUT_OPTION_KEYS) {
+    const value = get(key);
+    if (typeof value === "string" && value.trim()) options[key] = value.trim();
+    else if (typeof value === "number" && Number.isFinite(value)) options[key] = String(value);
+  }
+  return options;
 }
 
 export const MAX_CODEX_IMAGE_EDIT_BYTES = 20 * 1024 * 1024;
@@ -248,5 +264,6 @@ export function extractImageEditInputFromJson(body: unknown): ParsedImageEditInp
     imageMime: firstImage?.mime ?? null,
     images: parsedImages,
     imageInputCount: candidates.length,
+    outputOptions: pickImageOutputOptions((key) => obj[key]),
   };
 }

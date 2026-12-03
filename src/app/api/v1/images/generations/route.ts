@@ -39,7 +39,10 @@ import { generateRequestId } from "@/shared/utils/requestId";
 import { getSpecialtyModelsResponse } from "@/app/api/v1/_shared/specialtyCatalog";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
 import { runWithCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
-import { executeImageWithCredentialFallback } from "@/sse/services/imageCredentialRetry";
+import {
+  executeImageWithCredentialFallback,
+  executeImageFanOutAcrossAccounts,
+} from "@/sse/services/imageCredentialRetry";
 import { AUTHZ_HEADER_PEER_LOCALITY } from "@/server/authz/headers";
 import {
   assertCommonChatGptWebModelAvailable,
@@ -312,10 +315,19 @@ async function postHandler(request, context) {
     }
   }
 
-  const execution = await executeImageWithCredentialFallback({
+  // Codex returns one image per call; spread n>1 across accounts.
+  const fanOutCount =
+    provider === "codex" && Number.isInteger(body.n) && (body.n as number) > 1
+      ? (body.n as number)
+      : 1;
+  const attemptBody = fanOutCount > 1 ? { ...body, n: 1 } : body;
+  const execution = await (
+    fanOutCount > 1 ? executeImageFanOutAcrossAccounts : executeImageWithCredentialFallback
+  )({
     provider,
     requestedModel,
     credentials,
+    count: fanOutCount,
     execute: async (attemptCredentials) => {
       let proxyInfo = null;
       if (attemptCredentials?.connectionId) {
@@ -334,7 +346,7 @@ async function postHandler(request, context) {
           },
           () =>
             handleImageGeneration({
-              body,
+              body: attemptBody,
               credentials: attemptCredentials,
               log,
               ...(isCustomModel && { resolvedProvider: provider }),
