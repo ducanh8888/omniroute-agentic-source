@@ -1,6 +1,7 @@
 import {
   handleAdobeFireflyImageGeneration,
   handleCodexImageEdit,
+  handleImageGeneration,
   handleOpenAIImageEdit,
   handleOpenRouterImageEdit,
 } from "@omniroute/open-sse/handlers/imageGeneration.ts";
@@ -222,6 +223,74 @@ function buildAdobeFireflyEditDataUrls(
 }
 
 /**
+ * Muse Image (muse-code) edit: the image dispatcher posts `imageBytes` to Meta's
+ * /images/edits as multipart, so an edit is a generation call carrying the reference.
+ */
+function buildMuseImageEditBody(
+  modelStr: string,
+  input: {
+    prompt: string;
+    size: string | null;
+    responseFormat: string | null;
+    imageBytes: Buffer | null;
+    imageMime: string | null;
+  }
+): Record<string, unknown> {
+  return {
+    model: modelStr,
+    prompt: input.prompt,
+    size: input.size ?? undefined,
+    response_format: input.responseFormat ?? undefined,
+    n: 1,
+    imageBytes: input.imageBytes ?? undefined,
+    imageMime: input.imageMime ?? undefined,
+  };
+}
+
+async function handleMuseImageEditRequest(params: {
+  parsed: ReturnType<typeof parseImageModel>;
+  allowedConnections: string[] | null;
+  resolvedModel: string;
+  prompt: string;
+  size: string | null;
+  responseFormat: string | null;
+  imageBytes: Buffer | null;
+  imageMime: string | null;
+}): Promise<Response> {
+  const { parsed, allowedConnections, resolvedModel } = params;
+  const credentials = await getProviderCredentialsWithQuotaPreflight(
+    parsed.provider,
+    null,
+    allowedConnections,
+    resolvedModel
+  );
+  if (!credentials) {
+    return errorResponse(
+      HTTP_STATUS.UNAUTHORIZED,
+      `No credentials for provider: ${parsed.provider}`
+    );
+  }
+  if (credentials.allRateLimited) {
+    return unavailableResponse(
+      HTTP_STATUS.RATE_LIMITED,
+      `[${parsed.provider}] All accounts rate limited`,
+      credentials.retryAfter,
+      credentials.retryAfterHuman
+    );
+  }
+  const result = (await handleImageGeneration({
+    body: buildMuseImageEditBody(resolvedModel, params),
+    credentials,
+    log,
+  })) as ImageComboDispatchResult;
+  if (result.success) {
+    await clearRecoveredProviderState(credentials);
+    return jsonResponse(result.data);
+  }
+  return jsonResponse(toJsonErrorPayload(result.error, "Image edit provider error"), result.status);
+}
+
+/**
  * Adobe Firefly edit = storage upload + generate-async referenceBlobs (same as i2i generate).
  * Extracted from postHandler to keep cyclomatic/cognitive complexity in check
  * (config/quality/complexity-baseline.json ratchet).
@@ -345,6 +414,7 @@ function classifyImageEditTarget(
     if (
       providerConfig.format === "codex-responses" ||
       providerConfig.format === "adobe-firefly-image" ||
+      providerConfig.format === "muse-image" ||
       (providerConfig.format === "fal-ai" && isFalImageEditModel(parsed.model)) ||
       providerConfig.id === "openrouter"
     ) {
@@ -433,6 +503,20 @@ async function dispatchImageEditTarget(
           error: "Image edit proxy error",
         }))
       : editImage())) as ImageComboDispatchResult;
+  }
+
+  if (providerConfig?.format === "muse-image") {
+    return (await handleImageGeneration({
+      body: buildMuseImageEditBody(modelStr, {
+        prompt,
+        size,
+        responseFormat,
+        imageBytes,
+        imageMime,
+      }),
+      credentials: credentials as never,
+      log,
+    })) as ImageComboDispatchResult;
   }
 
   if (providerConfig?.format === "fal-ai" && isFalImageEditModel(parsed.model)) {
@@ -953,6 +1037,19 @@ async function postHandler(request: Request, _context?: unknown) {
       toJsonErrorPayload(result.error, "Image edit provider error"),
       result.status
     );
+  }
+
+  if (providerConfig?.format === "muse-image") {
+    return handleMuseImageEditRequest({
+      parsed,
+      allowedConnections,
+      resolvedModel,
+      prompt,
+      size,
+      responseFormat,
+      imageBytes,
+      imageMime,
+    });
   }
 
   // Other built-in providers do not expose an OpenAI-compatible edit endpoint.

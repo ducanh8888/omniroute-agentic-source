@@ -17,6 +17,7 @@ import {
   toRegistryImageModels,
 } from "../services/adobeFireflyModels.ts";
 import { AI_HORDE_IMAGE_PROVIDER } from "./providers/registry/aihorde/imageModels.ts";
+import { MUSE_CODE_IMAGE_PROVIDER } from "./providers/registry/muse-code/imageModels.ts";
 
 interface ImageModelEntry {
   id: string;
@@ -892,6 +893,7 @@ export const IMAGE_PROVIDERS: Record<string, ImageProviderConfig> = {
     supportedSizes: ["1024x1024", "2048x2048"],
   },
   aihorde: AI_HORDE_IMAGE_PROVIDER,
+  "muse-code": MUSE_CODE_IMAGE_PROVIDER,
 
   // Keep UC after every existing image provider because parseImageModel() resolves
   // bare duplicate ids by first match. Explicit `uc/` routes remain available while
