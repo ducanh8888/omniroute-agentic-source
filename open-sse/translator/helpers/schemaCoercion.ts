@@ -68,6 +68,12 @@ function coerceNumericString(value: unknown): unknown {
   return Number.isFinite(parsed) ? parsed : value;
 }
 
+function coerceContainsCount(value: unknown): unknown {
+  if (typeof value !== "string" || !/^\s*\d+\s*$/.test(value)) return value;
+  const count = Number(value.trim());
+  return Number.isSafeInteger(count) ? count : value;
+}
+
 function mapRecordValues(record: JsonRecord): JsonRecord {
   return Object.fromEntries(
     Object.entries(record).map(([key, value]) => [key, coerceSchemaNumericFields(value)])
@@ -103,6 +109,11 @@ export function coerceSchemaNumericFields(schema: unknown): unknown {
       result[field] = coerceNumericString(result[field]);
     }
   }
+
+  for (const field of ["minContains", "maxContains"]) {
+    if (field in result) result[field] = coerceContainsCount(result[field]);
+  }
+  if (isPlainObject(result.contains)) result.contains = coerceSchemaNumericFields(result.contains);
 
   if (isPlainObject(result.properties)) {
     result.properties = mapRecordValues(result.properties);

@@ -691,9 +691,14 @@ function openaiToGeminiBase(
     if (hasGoogleSearch) {
       result.tools.push({ googleSearch: {} });
     }
-    result.toolConfig = {
-      functionCallingConfig: convertOpenAIToolChoiceToGemini(body.tool_choice),
-    };
+    const functionCallingConfig = convertOpenAIToolChoiceToGemini(body.tool_choice);
+    if (
+      !toolNameOptions.supportsSignatureBypass ||
+      !ANTIGRAVITY_FORCED_TOOL_REJECTING_MODEL.test(model) ||
+      (functionCallingConfig.mode !== "VALIDATED" && functionCallingConfig.mode !== "ANY")
+    ) {
+      result.toolConfig = { functionCallingConfig };
+    }
   } else if (hasGoogleSearch) {
     result.tools = [{ googleSearch: {} }];
   }
@@ -759,6 +764,9 @@ export function openaiToGeminiRequest(
   });
 }
 
+const ANTIGRAVITY_FORCED_TOOL_REJECTING_MODEL =
+  /(?:^|[/.])claude-(?:(?:opus|sonnet)-5[-.][56]|fable-5[-.][12]|mythos-5[-.]1)(?!\d)/i;
+
 // OpenAI -> Cloud Code Gemini payload used by Antigravity.
 export function openaiToCloudCodeGeminiRequest(
   model: string,
@@ -769,12 +777,38 @@ export function openaiToCloudCodeGeminiRequest(
     signaturelessToolCallMode?: "native" | "text" | "context";
   } = {}
 ) {
-  const request = openaiToGeminiBase(model, body, stream, {
-    stripNamespace: true,
-    signatureNamespace: options.signatureNamespace,
-    signaturelessToolCallMode: options.signaturelessToolCallMode,
-    supportsSignatureBypass: true,
-  });
+  const format = body.response_format as
+    { type?: string; json_schema?: { schema?: unknown; [key: string]: unknown } } | undefined;
+  const promptedFormat =
+    ANTIGRAVITY_FORCED_TOOL_REJECTING_MODEL.test(model) &&
+    (format?.type === "json_schema" || format?.type === "json_object")
+      ? format
+      : undefined;
+  const request = openaiToGeminiBase(
+    model,
+    promptedFormat ? { ...body, response_format: undefined } : body,
+    stream,
+    {
+      stripNamespace: true,
+      signatureNamespace: options.signatureNamespace,
+      signaturelessToolCallMode: options.signaturelessToolCallMode,
+      supportsSignatureBypass: true,
+    }
+  );
+
+  if (promptedFormat) {
+    const schema = promptedFormat.json_schema?.schema ?? promptedFormat.json_schema;
+    const instruction =
+      promptedFormat.type === "json_schema" && schema
+        ? `You must respond with valid JSON that strictly follows this JSON schema:\n\`\`\`json\n${JSON.stringify(schema, null, 2)}\n\`\`\`\nRespond ONLY with the JSON object, no other text and no markdown code fences.`
+        : promptedFormat.type === "json_object"
+          ? "You must respond with valid JSON. Respond ONLY with a JSON object, no other text and no markdown code fences."
+          : null;
+    if (instruction) {
+      request.systemInstruction ??= { role: "system", parts: [] };
+      request.systemInstruction.parts.push({ text: instruction });
+    }
+  }
 
   // Standard Gemini requests retain the historical all-OFF defaults, but Cloud Code
   // must receive safety policy only when the caller explicitly supplied it.
@@ -874,9 +908,11 @@ function wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials = null) {
     // Reuse the toolConfig openaiToGeminiBase already computed from the caller's
     // tool_choice (cloudCodeRequest is that function's return value) instead of
     // re-deriving a hardcoded default here — see convertOpenAIToolChoiceToGemini.
-    envelope.request.toolConfig = cloudCodeRequest.toolConfig ?? {
-      functionCallingConfig: { mode: "VALIDATED" },
-    };
+    if (cloudCodeRequest.toolConfig || !ANTIGRAVITY_FORCED_TOOL_REJECTING_MODEL.test(model)) {
+      envelope.request.toolConfig = cloudCodeRequest.toolConfig ?? {
+        functionCallingConfig: { mode: "VALIDATED" },
+      };
+    }
   }
 
   return envelope;

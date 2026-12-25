@@ -1243,7 +1243,6 @@ test("CodexExecutor.execute skips identity headers for unsafe session ids", asyn
   const executor = new CodexExecutor();
   const originalFetch = globalThis.fetch;
   let capturedHeaders: Headers | null = null;
-
   globalThis.fetch = async (_url, init) => {
     capturedHeaders = new Headers(init?.headers as HeadersInit);
     return new Response(JSON.stringify({ id: "resp_identity", object: "response" }), {
@@ -1269,6 +1268,7 @@ test("CodexExecutor.execute skips identity headers for unsafe session ids", asyn
     assert.ok(capturedHeaders?.get("x-client-request-id"));
     assert.ok(capturedHeaders?.get("x-codex-window-id"));
     assert.ok(capturedHeaders?.get("x-codex-turn-metadata"));
+    assert.ok(![...capturedHeaders!.values()].some((value) => value.includes("bad")));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1541,7 +1541,7 @@ test("CodexExecutor.refreshCredentials refreshes OAuth tokens and returns null w
   }
 });
 
-test("CodexExecutor.refreshCredentials returns null for unrecoverable errors to preserve original credentials", async () => {
+test("CodexExecutor.refreshCredentials returns the unrecoverable sentinel so the reactive path can park the connection", async () => {
   // Source intentionally returns null (not an error object) so that base.ts does
   // not spread stale error fields onto activeCredentials. The upstream 401/403
   // drives the proper re-auth / mark-expired path instead.
@@ -1556,7 +1556,8 @@ test("CodexExecutor.refreshCredentials returns null for unrecoverable errors to 
 
   try {
     const result = await executor.refreshCredentials({ refreshToken: "dead-token" }, null);
-    assert.equal(result, null, "should return null to leave original credentials untouched");
+    assert.equal((result as Record<string, unknown>)?.error, "unrecoverable_refresh_error");
+    assert.equal((result as Record<string, unknown>)?.accessToken, undefined);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -10,6 +10,7 @@ const { handleImageGeneration, resolveCodexImageOutputFormat, resolveCodexImageO
   await import("../../open-sse/handlers/imageGeneration.ts");
 const { executeImageWithCredentialFallback, executeImageFanOutAcrossAccounts } =
   await import("../../src/sse/services/imageCredentialRetry.ts");
+const { runImageComboTargets } = await import("../../open-sse/services/imageCombo.ts");
 const { getCallLogApiKeyContext, runWithCallLogApiKeyContext } =
   await import("../../src/lib/usage/callLogApiKeyContext.ts");
 
@@ -258,9 +259,111 @@ test("fan-out returns the failure when every image fails", async () => {
   assert.equal(execution.result.status, 400);
 });
 
+test("Codex fan-out preserves successful slots and reports failed slots", async () => {
+  const accounts = [0, 1, 2].map((index) => ({ connectionId: `slot-${index}` }));
+  const execution: any = await executeImageFanOutAcrossAccounts({
+    provider: "codex",
+    requestedModel: "gpt-5.6-sol",
+    credentials: accounts[0],
+    count: 3,
+    selectNextCredentials: async (_provider, _model, excluded) =>
+      accounts.find((account) => !excluded.has(account.connectionId)) ?? null,
+    execute: async (credentials: any) => {
+      const index = Number(credentials.connectionId.slice(-1));
+      return index === 1
+        ? { success: false, status: 502, submissionState: "ambiguous" }
+        : { success: true, data: { data: [{ b64_json: `image-${index}` }] } };
+    },
+  });
+  assert.equal(execution.result.success, true);
+  assert.deepEqual(execution.result.data.data, [{ b64_json: "image-0" }, { b64_json: "image-2" }]);
+  assert.deepEqual(execution.result.data.partial_completion, {
+    requested_count: 3,
+    successful_slots: [0, 2],
+    failures: [{ index: 1, status: 502, submission_ambiguous: true }],
+  });
+});
+
+test("ambiguous Codex image failure does not rotate credentials", async () => {
+  let calls = 0;
+  const execution = await executeImageWithCredentialFallback({
+    provider: "codex",
+    requestedModel: "gpt-5.6-sol",
+    credentials: { connectionId: "first" },
+    selectNextCredentials: async () => ({ connectionId: "second" }),
+    execute: async () => {
+      calls++;
+      return { success: false, status: 502, retryable: true, submissionState: "ambiguous" };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(execution.result.success, false);
+});
+
+test("Codex hosted image treats transport and upstream 5xx failures as ambiguous", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const failure of ["network", "upstream", "empty"] as const) {
+      globalThis.fetch = (async () => {
+        if (failure === "network") throw new Error("connection lost");
+        if (failure === "upstream") return new Response("failed", { status: 503 });
+        return new Response("data: [DONE]\n\n", { status: 200 });
+      }) as typeof fetch;
+      const result: any = await handleImageGeneration({
+        body: { model: "codex/gpt-5.6-sol", prompt: "kitten" },
+        credentials: { accessToken: "codex-token" },
+        log: null,
+      });
+      assert.equal(result.success, false);
+      assert.equal(result.submissionState, "ambiguous", failure);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("all failed fan-out favors ambiguous failure over account rejection", async () => {
+  const accounts = [0, 1].map((index) => ({ connectionId: `slot-${index}` }));
+  const execution = await executeImageFanOutAcrossAccounts({
+    provider: "codex",
+    requestedModel: "gpt-5.6-sol",
+    credentials: accounts[0],
+    count: 2,
+    selectNextCredentials: async (_provider, _model, excluded) =>
+      accounts.find((account) => !excluded.has(account.connectionId)) ?? null,
+    execute: async (credentials: any) =>
+      credentials.connectionId === "slot-0"
+        ? { success: false, status: 401 }
+        : { success: false, status: 502, submissionState: "ambiguous" },
+  });
+  assert.equal(execution.result.status, 502);
+  assert.equal(execution.result.submissionState, "ambiguous");
+});
+
+test("image combo stops before replaying ambiguous Codex submissions", async () => {
+  let calls = 0;
+  const run = await runImageComboTargets(
+    [{ modelStr: "codex/gpt-5.6-sol" }, { modelStr: "codex/gpt-5.6-terra" }],
+    {
+      resolveProvider: (target: { modelStr: string }) => ({
+        provider: "codex",
+        model: target.modelStr,
+      }),
+      resolveCredentials: async () => ({ connectionId: "first" }),
+      dispatch: async () => {
+        calls++;
+        return { success: false, status: 502, submissionState: "ambiguous" as const };
+      },
+    }
+  );
+  assert.equal(calls, 1);
+  assert.equal(run.outcome, "terminal");
+});
+
 test("codex image: requested size is named in the instructions, omitted otherwise", async () => {
   const originalFetch = globalThis.fetch;
   let captured: any;
+
   globalThis.fetch = (async (_url: unknown, options: any = {}) => {
     captured = JSON.parse(String(options.body || "{}"));
     return new Response(codexSSE("YWJj"), { status: 200 });

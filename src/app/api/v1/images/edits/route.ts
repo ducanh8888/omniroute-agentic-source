@@ -872,6 +872,10 @@ async function postHandler(request: Request, _context?: unknown) {
       provider: parsed.provider,
       requestedModel: resolvedModel,
       credentials,
+      selectNextCredentials: (provider, model, excluded) =>
+        getProviderCredentialsWithQuotaPreflight(provider, null, allowedConnections, model, {
+          excludeConnectionIds: Array.from(excluded),
+        }),
       execute: async (attemptCredentials) => {
         const attemptDetails = attemptCredentials as {
           connectionId?: unknown;

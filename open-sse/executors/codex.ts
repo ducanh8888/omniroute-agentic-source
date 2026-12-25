@@ -29,16 +29,23 @@ import {
   getCodexUserAgent,
   normalizeCodexSessionId,
 } from "../config/codexClient.ts";
-import { deriveCodexConversationId } from "./codex/conversationId.ts";
+import {
+  applyCodexCacheSessionHeader,
+  CODEX_TRANSIENT_CACHE_SESSION_KEY,
+  readCodexCacheSessionHeader,
+  resolveCodexPromptCacheKey,
+} from "./codex/promptCacheKey.ts";
 import type { KeyHealth } from "../services/apiKeyRotator.ts";
 import {
   applyCodexClientIdentityHeaders,
   applyCodexClientMetadata,
   applyCodexOriginalIdentityHeaders,
   type CodexClientIdentity,
+  getCodexClientSessionId,
   withCodexFingerprintCredentials,
 } from "../config/codexIdentity.ts";
 import { getAccessToken } from "../services/tokenRefresh.ts";
+import { neutraliseHarmonyTokensInBody } from "../utils/harmonyTokens.ts";
 import { sanitizeCodexResponsesInput } from "../services/responsesInputSanitizer.ts";
 import { applyReasoningInputPolicy } from "../services/reasoningInputPolicy.ts";
 import { getForcedReasoningEffort } from "../utils/reasoningRuleContext.ts";
@@ -859,11 +866,21 @@ export class CodexExecutor extends BaseExecutor {
       input.model
     );
     const requestInput = requestBody === input.body ? input : { ...input, body: requestBody };
-    const credentials = withCodexFingerprintCredentials(
+    const fingerprintedCredentials = withCodexFingerprintCredentials(
       requestInput.credentials,
       requestInput.clientHeaders,
       requestInput.body
     );
+    const headerCacheSessionId = readCodexCacheSessionHeader(requestInput.clientHeaders);
+    const credentials = headerCacheSessionId
+      ? {
+          ...fingerprintedCredentials,
+          providerSpecificData: {
+            ...(fingerprintedCredentials?.providerSpecificData || {}),
+            [CODEX_TRANSIENT_CACHE_SESSION_KEY]: headerCacheSessionId,
+          },
+        }
+      : fingerprintedCredentials;
     const nextInput = { ...requestInput, credentials };
     const forcedEffort = getForcedReasoningEffort(credentials);
     if (forcedEffort) {
@@ -984,7 +1001,16 @@ export class CodexExecutor extends BaseExecutor {
     }
 
     const url = CODEX_RESPONSES_WS_URL;
-    const headers = normalizeCodexWsHeaders(this.buildHeaders(nextInput.credentials, true));
+    const headers = normalizeCodexWsHeaders(
+      this.buildHeaders(
+        nextInput.credentials,
+        true,
+        nextInput.clientHeaders,
+        nextInput.model,
+        undefined,
+        nextInput.body as Record<string, unknown> | null
+      )
+    );
     mergeUpstreamExtraHeaders(headers, nextInput.upstreamExtraHeaders);
 
     const transformedBody = (await this.transformRequest(
@@ -993,6 +1019,7 @@ export class CodexExecutor extends BaseExecutor {
       true,
       nextInput.credentials
     )) as Record<string, unknown>;
+    applyCodexCacheSessionHeader(headers, transformedBody, nextInput.credentials);
     transformedBody.model = getCodexUpstreamModel(transformedBody.model || nextInput.model);
     delete transformedBody.stream;
     delete transformedBody.stream_options;
@@ -1254,9 +1281,14 @@ export class CodexExecutor extends BaseExecutor {
     // session_id header — enables prompt cache affinity on the Codex backend.
     // The official Codex client sets this to conversation_id (a stable UUID per session).
     // Ref: openai/codex codex-api/src/requests/headers.rs build_conversation_headers()
-    const cacheSessionId = this.getPromptCacheSessionId(credentials, body ?? null);
-    if (cacheSessionId) {
-      headers["session_id"] = cacheSessionId;
+    const cacheKey = normalizeCodexSessionId(body?.prompt_cache_key);
+    const normalizedWorkspaceId = normalizeCodexSessionId(workspaceId);
+    const requestSessionId =
+      (clientHeaders ? getCodexClientSessionId(clientHeaders) : null) ||
+      (cacheKey && cacheKey !== normalizedWorkspaceId ? cacheKey : null);
+    if (requestSessionId) {
+      headers["session_id"] = requestSessionId;
+      headers["session-id"] = requestSessionId;
     }
     applyCodexOriginalIdentityHeaders(headers, originalIdentityHeaders);
     applyCodexClientIdentityHeaders(headers, clientIdentity);
@@ -1283,20 +1315,7 @@ export class CodexExecutor extends BaseExecutor {
     credentials: ProviderCredentials | null | undefined,
     body: Record<string, unknown> | null
   ): string | null {
-    const promptCacheKey = normalizeCodexSessionId(body?.prompt_cache_key);
-    if (promptCacheKey) return promptCacheKey;
-
-    // Prefer per-session identifiers from the client request body
-    const sessionId = body?.session_id ?? body?.conversation_id;
-    const normalizedSessionId = normalizeCodexSessionId(sessionId);
-    if (normalizedSessionId) {
-      return normalizedSessionId;
-    }
-    const workspaceId = credentials?.providerSpecificData?.workspaceId;
-    const derived = deriveCodexConversationId(body, workspaceId);
-    if (derived) return derived;
-    // Last resort only (no session header, no user turn): account-wide workspaceId.
-    return normalizeCodexSessionId(workspaceId) || null;
+    return resolveCodexPromptCacheKey(credentials, body);
   }
 
   /**
@@ -1323,13 +1342,9 @@ export class CodexExecutor extends BaseExecutor {
         "TOKEN_REFRESH",
         `Codex: token refresh failed (${result.error}) — re-authentication required`
       );
-      // Return null (not the error-only object): base.ts spreads any truthy
-      // result onto activeCredentials and persists it via onCredentialsRefreshed.
-      // Spreading `{ error }` would keep the stale/expired accessToken in place
-      // and write garbage to the connection. Returning null leaves the original
-      // credentials untouched so the upstream 401/403 drives the proper
-      // re-auth / mark-expired path instead.
-      return null;
+      // Preserve the unrecoverable sentinel for the reactive refresh path.
+      // The proactive base executor guards against spreading this into credentials.
+      return result;
     }
     return result;
   }
@@ -1584,12 +1599,8 @@ export class CodexExecutor extends BaseExecutor {
     // Ref: openai/codex core/src/client.rs line 853:
     //   let prompt_cache_key = Some(self.client.state.conversation_id.to_string());
     // IMPORTANT: Capture session/conversation IDs BEFORE deletion below (#1643).
-    if (!body.prompt_cache_key) {
-      const cacheSessionId = this.getPromptCacheSessionId(credentials, body);
-      if (cacheSessionId) {
-        body.prompt_cache_key = cacheSessionId;
-      }
-    }
+    const cacheSessionId = this.getPromptCacheSessionId(credentials, body);
+    if (cacheSessionId) body.prompt_cache_key = cacheSessionId;
     if (!isCompactRequest) {
       applyCodexClientMetadata(
         body,
@@ -1610,6 +1621,7 @@ export class CodexExecutor extends BaseExecutor {
         credentials?.providerSpecificData?.preserveEncryptedReasoning === true,
     });
 
+    neutraliseHarmonyTokensInBody(body);
     if (nativeCodexPassthrough) {
       return body;
     }

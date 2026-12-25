@@ -1,3 +1,4 @@
+import { applyCodexCacheSessionHeader } from "./codex/promptCacheKey.ts";
 import { HTTP_STATUS, FETCH_TIMEOUT_MS } from "../config/constants.ts";
 import { getRegistryEntry, requireCompatibleBaseUrl } from "../config/providerRegistry.ts";
 import { resolveFetchStartTimeout } from "../utils/fetchStartTimeoutPolicy.ts";
@@ -931,6 +932,9 @@ export class BaseExecutor {
 
       // Re-synchronize skills beta with the finalized transformed body (#14200):
       syncSkillsBeta(headers, this.provider, transformedBody, usesClaudeCodeProtocol);
+      if (this.provider === "codex") {
+        applyCodexCacheSessionHeader(headers, transformedBody, requestCredentials);
+      }
 
       // Timeout only covers response start; stream stalls are handled downstream.
       // #11526: streaming requests cap the headers-wait phase to a client-realistic

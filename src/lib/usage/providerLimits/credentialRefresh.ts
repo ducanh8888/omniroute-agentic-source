@@ -1,3 +1,4 @@
+import { isUnrecoverableRefreshError } from "@omniroute/open-sse/services/tokenRefresh.ts";
 import { updateProviderConnection } from "@/lib/db/providers";
 import type { BaseExecutor } from "@omniroute/open-sse/executors/base";
 import {
@@ -123,7 +124,8 @@ export async function refreshAndUpdateCredentialsWithResolver(
     executor.refreshCredentials(credentials, console)
   )) as CredentialRefreshResult | null;
 
-  if (!refreshResult) {
+  // An unrecoverable-refresh sentinel ({ error, code }) carries no token: treat it as a failed refresh.
+  if (!refreshResult || isUnrecoverableRefreshError(refreshResult)) {
     if (connection.accessToken) {
       return { connection, refreshed: false };
     }

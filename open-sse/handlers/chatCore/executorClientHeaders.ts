@@ -7,6 +7,10 @@
  * one is supplied and not already present. Returns null when nothing was collected. Side-effect-free;
  * OpenCode additionally retains explicit conversation identity before body translation.
  */
+import {
+  CODEX_METADATA_CACHE_SESSION_HEADER,
+  preserveCodexMetadataSessionIdentity,
+} from "../../executors/codex/promptCacheKey.ts";
 import { preserveOpencodeSessionIdentity } from "../../utils/opencodeSessionIdentity.ts";
 
 export function buildExecutorClientHeaders(
@@ -20,6 +24,7 @@ export function buildExecutorClientHeaders(
     return (
       lowerKey === "x-omniroute-lease-owner" ||
       lowerKey === "x-omniroute-lease-generation" ||
+      lowerKey === CODEX_METADATA_CACHE_SESSION_HEADER ||
       lowerKey === "x-deadline-token"
     );
   };
@@ -45,5 +50,6 @@ export function buildExecutorClientHeaders(
   }
 
   preserveOpencodeSessionIdentity(normalized, request);
+  preserveCodexMetadataSessionIdentity(normalized, request);
   return Object.keys(normalized).length > 0 ? normalized : null;
 }

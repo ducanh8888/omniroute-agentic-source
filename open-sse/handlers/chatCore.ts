@@ -3817,6 +3817,28 @@ async function handleChatCoreInner({
       }
       return newCredentials;
     }
+    if (provider === "codex" && casConnectionId && isUnrecoverableRefreshError(newCredentials)) {
+      try {
+        const latest = await getProviderConnectionById(casConnectionId);
+        if (!wasRefreshTokenRotated(attemptedRefreshToken, latest?.refreshToken)) {
+          const code = String(newCredentials.code ?? "unrecoverable_refresh_error");
+          await writeTerminalStatus(
+            casConnectionId,
+            {
+              testStatus: "expired",
+              isActive: false,
+              lastError: `Refresh token rejected (${code}); re-authentication required`,
+              lastErrorType: "unauthorized",
+              errorCode: "401",
+            },
+            "production"
+          );
+          log?.warn?.("TOKEN", `Codex refresh token rejected (${code}); connection deactivated, re-authentication required`);
+        }
+      } catch (error) {
+        log?.warn?.("TOKEN", `Revoked-refresh deactivation failed (non-fatal): ${error}`);
+      }
+    }
     return null;
   };
 
@@ -4158,7 +4180,15 @@ async function handleChatCoreInner({
             label: "GCP project required",
             suffix: "routing to other accounts (enter a Project ID to restore)",
           });
-        } else if (errorType === PROVIDER_ERROR_TYPES.MODEL_NOT_FOUND) {
+        } else if (
+          errorType === PROVIDER_ERROR_TYPES.MODEL_NOT_FOUND &&
+          // Codex can return this refusal between successful calls on the same account.
+          !(
+            provider === "codex" &&
+            statusCode === 400 &&
+            message.includes("model is not supported when using Codex with a ChatGPT account")
+          )
+        ) {
           const notFoundCooldownMs = COOLDOWN_MS.notFound;
           if (!(await shouldIsolateProbeFailures())) {
             const modelToLock = targetModel || model;

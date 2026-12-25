@@ -20,6 +20,7 @@ interface ImageGenerationResult {
   // so providers that never set it keep the original 401-only fallback
   // behavior unchanged.
   retryable?: boolean;
+  submissionState?: "ambiguous" | "definitive-failure";
 }
 
 interface ImageCredentialRetryOptions {
@@ -140,9 +141,10 @@ export async function executeImageWithCredentialFallback({
       execute(attemptCredentials)
     );
     const shouldTryAnotherAccount =
-      Number(lastResult.status) === 401 ||
-      lastResult.retryable === true ||
-      isAntigravityImageQuotaExhausted(provider, lastResult);
+      lastResult.submissionState !== "ambiguous" &&
+      (Number(lastResult.status) === 401 ||
+        lastResult.retryable === true ||
+        isAntigravityImageQuotaExhausted(provider, lastResult));
     if (lastResult.success || !shouldTryAnotherAccount || !connectionId) {
       return { credentials: lastCredentials, result: lastResult };
     }
@@ -221,7 +223,9 @@ export async function executeImageFanOutAcrossAccounts({
   );
 
   const succeeded = slots.filter((slot) => slot.result.success);
-  if (succeeded.length === 0) return slots[0];
+  if (succeeded.length === 0) {
+    return slots.find((slot) => slot.result.submissionState === "ambiguous") ?? slots[0];
+  }
   if (succeeded.length < slots.length) {
     log.warn("IMAGE", "Some fanned-out image requests failed; returning the successful ones", {
       provider,
@@ -230,16 +234,40 @@ export async function executeImageFanOutAcrossAccounts({
     });
   }
 
-  const images = succeeded.flatMap((slot) => {
+  const successfulSlots: number[] = [];
+  const failures: Array<{ index: number; status: number; submission_ambiguous: boolean }> = [];
+  const images = slots.flatMap((slot, index) => {
+    if (!slot.result.success) {
+      failures.push({
+        index,
+        status: slot.result.status ?? 500,
+        submission_ambiguous: slot.result.submissionState === "ambiguous",
+      });
+      return [];
+    }
     const data = (slot.result.data as { data?: unknown[] } | undefined)?.data;
-    return Array.isArray(data) ? data : [];
+    if (!Array.isArray(data)) return [];
+    successfulSlots.push(...data.map(() => index));
+    return data;
   });
   const first = succeeded[0];
   return {
     credentials: first.credentials,
     result: {
       ...first.result,
-      data: { ...(first.result.data as Record<string, unknown>), data: images },
+      data: {
+        ...(first.result.data as Record<string, unknown>),
+        data: images,
+        ...(failures.length
+          ? {
+              partial_completion: {
+                requested_count: count,
+                successful_slots: successfulSlots,
+                failures,
+              },
+            }
+          : {}),
+      },
     },
   };
 }

@@ -305,12 +305,25 @@ export function classifyQualityFailure(quality: ResponseQualityResult): {
   return { status: upstream.status, kind, requestScoped: upstream.requestScoped };
 }
 
+const CREDENTIAL_AUTH_ERROR_CODES = new Set([
+  "token_expired",
+  "expired_token",
+  "token_invalidated",
+  "token_revoked",
+  "invalid_token",
+  "invalid_api_key",
+  "authentication_error",
+  "unauthorized",
+]);
+
 export function isRequestScopedUpstreamFailure(error?: {
   code?: string | null;
   type?: string | null;
+  status?: number | null;
 }): boolean {
   const code = typeof error?.code === "string" ? error.code.toLowerCase() : "";
   const type = typeof error?.type === "string" ? error.type.toLowerCase() : "";
+  if (error?.status === 401 || CREDENTIAL_AUTH_ERROR_CODES.has(code)) return false;
   return (
     REQUEST_SCOPED_UPSTREAM_ERROR_CODES[code] === true ||
     type === "invalid_request_error" ||
@@ -331,7 +344,7 @@ export function isComboRequestScopedFailure(
 ): boolean {
   return (
     getTrustedLocalRateLimitResponse(response) !== null ||
-    isRequestScopedUpstreamFailure(error) ||
+    isRequestScopedUpstreamFailure({ ...error, status: response.status }) ||
     (response.status === 404 && isResourceNotFoundResponse(errorText)) ||
     // #14313: body-only free-tier refusals (relayed sentence, no error.type kept).
     isOpencodeFreeTierRefusal(response.status, errorText)
@@ -436,7 +449,11 @@ export function shouldSkipConnDisable(
     // #14815: translation fails locally on the client's body — no account is at fault.
     result.errorCode === TRANSLATION_FAILURE_CODE ||
     (is401 && hasExtraKeys) ||
-    isRequestScopedUpstreamFailure({ code: result.errorCode, type: result.errorType }) ||
+    isRequestScopedUpstreamFailure({
+      code: result.errorCode,
+      type: result.errorType,
+      status: result.status,
+    }) ||
     isSelfInflictedUpstreamTimeout(result.status, result.errorType, provider) ||
     isReqScoped400
   );

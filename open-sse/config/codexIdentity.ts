@@ -34,6 +34,7 @@ export type CodexClientIdentity = {
   turnId: string;
   windowId: string;
   turnStartedAtUnixMs: number;
+  clientSessionId?: string | null;
 };
 
 type CodexIdentityOptions = {
@@ -236,12 +237,30 @@ export function getCodexConvergedThreadId(
   );
 }
 
+export function resolveCodexThreadScopedPromptCacheKey(
+  promptCacheKey: unknown,
+  identity: CodexClientIdentity | null | undefined,
+  providerSpecificData?: Record<string, unknown> | null,
+  accountKey?: string | null
+): string | null {
+  if (providerSpecificData?.codexPromptCacheKeyScope !== "thread") return null;
+  if (!identity || identity.mode !== "session" || !identity.threadId) return null;
+  const clientKey = normalizeCodexSessionId(promptCacheKey);
+  if (!clientKey || clientKey === identity.threadId) return null;
+  const derived = getCodexConvergedThreadId(clientKey, providerSpecificData, accountKey);
+  return derived === identity.threadId ? identity.threadId : null;
+}
+
 export function getCodexClientSessionId(
   headers: Headers | Record<string, unknown> | null | undefined
 ): string | null {
   return (
     normalizeCodexSessionId(readNamedHeader(headers, "session-id")) ||
     normalizeCodexSessionId(readNamedHeader(headers, "session_id")) ||
+    normalizeCodexSessionId(readNamedHeader(headers, "x-opencode-session-id")) ||
+    normalizeCodexSessionId(readNamedHeader(headers, "x-session-affinity")) ||
+    normalizeCodexSessionId(readNamedHeader(headers, "x-session-id")) ||
+    normalizeCodexSessionId(readNamedHeader(headers, "x-claude-code-session-id")) ||
     null
   );
 }
@@ -279,6 +298,7 @@ export function createCodexClientIdentity(
     options.mode ?? getCodexFingerprintMode(providerSpecificData, options.isOAuth ?? true);
   if (mode === "off") return null;
 
+  const normalizedClientSessionId = normalizeCodexSessionId(clientSessionId);
   const installationId = getCodexInstallationId(providerSpecificData, options.accountKey);
   if (mode === "device") {
     return {
@@ -289,6 +309,7 @@ export function createCodexClientIdentity(
       turnId: "",
       windowId: "",
       turnStartedAtUnixMs: Date.now(),
+      clientSessionId: normalizedClientSessionId,
     };
   }
 
@@ -296,8 +317,11 @@ export function createCodexClientIdentity(
   const threadId =
     mode === "full"
       ? sessionId
-      : getCodexConvergedThreadId(clientSessionId, providerSpecificData, options.accountKey) ||
-        sessionId;
+      : getCodexConvergedThreadId(
+          normalizedClientSessionId,
+          providerSpecificData,
+          options.accountKey
+        ) || sessionId;
 
   return {
     mode,
@@ -307,6 +331,7 @@ export function createCodexClientIdentity(
     turnId: randomUUID(),
     windowId: `${threadId}:0`,
     turnStartedAtUnixMs: Date.now(),
+    clientSessionId: normalizedClientSessionId,
   };
 }
 
@@ -480,6 +505,10 @@ export function applyCodexClientIdentityHeaders(
   );
 }
 
+// The Responses API rejects a client_metadata above this many characters (Codex CLI 0.174,
+// codex-rs core/src/responses_metadata.rs).
+const MAX_CLIENT_METADATA_CHARS = 8096;
+
 export function applyCodexClientMetadata(
   body: Record<string, unknown>,
   identity?: CodexClientIdentity | null
@@ -509,6 +538,14 @@ export function applyCodexClientMetadata(
     );
   }
 
+  // The added keys (and the identity merged into the turn metadata) must not push a request over
+  // the limit: keep the client's own metadata as it came when they do not fit.
+  if (
+    body.client_metadata !== undefined &&
+    JSON.stringify(existing).length > MAX_CLIENT_METADATA_CHARS
+  ) {
+    return;
+  }
   body.client_metadata = existing;
 }
 

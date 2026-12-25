@@ -31,9 +31,7 @@ export function isCodexFreePlan(providerSpecificData: unknown): boolean {
     chatgptPlanType?: unknown;
   };
   const plan =
-    typeof data.workspacePlanType === "string"
-      ? data.workspacePlanType
-      : data.chatgptPlanType;
+    typeof data.workspacePlanType === "string" ? data.workspacePlanType : data.chatgptPlanType;
   return typeof plan === "string" && plan.trim().toLowerCase() === "free";
 }
 
@@ -145,6 +143,97 @@ function isPlainObject(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function stripCodexUniqueItems(schema: unknown): unknown {
+  if (!isPlainObject(schema)) return schema;
+  const result: JsonRecord = { ...schema };
+  delete result.uniqueItems;
+  for (const field of [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+  ]) {
+    if (isPlainObject(result[field])) {
+      result[field] = Object.fromEntries(
+        Object.entries(result[field]).map(([key, value]) => [key, stripCodexUniqueItems(value)])
+      );
+    }
+  }
+  for (const field of [
+    "items",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+  ]) {
+    if (result[field] !== undefined) result[field] = stripCodexUniqueItems(result[field]);
+  }
+  for (const field of ["prefixItems", "allOf", "anyOf", "oneOf"]) {
+    if (Array.isArray(result[field]))
+      result[field] = (result[field] as unknown[]).map(stripCodexUniqueItems);
+  }
+  return result;
+}
+
+function coerceCodexContainsCounts(schema: unknown): unknown {
+  if (!isPlainObject(schema)) return schema;
+  const result: JsonRecord = { ...schema };
+  for (const field of ["minContains", "maxContains"]) {
+    const value = result[field];
+    if (typeof value === "string" && /^\s*\d+\s*$/.test(value)) {
+      const count = Number(value.trim());
+      if (Number.isSafeInteger(count)) result[field] = count;
+    }
+  }
+  for (const field of [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+  ]) {
+    if (isPlainObject(result[field])) {
+      result[field] = Object.fromEntries(
+        Object.entries(result[field]).map(([key, value]) => [key, coerceCodexContainsCounts(value)])
+      );
+    }
+  }
+  for (const field of [
+    "items",
+    "contains",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+  ]) {
+    if (result[field] !== undefined) result[field] = coerceCodexContainsCounts(result[field]);
+  }
+  for (const field of ["prefixItems", "allOf", "anyOf", "oneOf"]) {
+    if (Array.isArray(result[field]))
+      result[field] = (result[field] as unknown[]).map(coerceCodexContainsCounts);
+  }
+  return result;
+}
+
+function normalizeCodexParameters(parameters: unknown): unknown {
+  return stripCodexUniqueItems(coerceCodexContainsCounts(parameters));
+}
+
+function normalizeAdditionalToolSchemas(tool: unknown): unknown {
+  if (!isPlainObject(tool)) return tool;
+  if (tool.type === "namespace" && Array.isArray(tool.tools)) {
+    return { ...tool, tools: tool.tools.map(normalizeAdditionalToolSchemas) };
+  }
+  if (tool.type !== "function" || !isPlainObject(tool.parameters)) return tool;
+  return { ...tool, parameters: normalizeCodexParameters(tool.parameters) };
+}
+
 export function normalizeCodexTools(
   body: Record<string, unknown>,
   options?: {
@@ -153,6 +242,13 @@ export function normalizeCodexTools(
     defaultFunctionStrict?: boolean;
   }
 ): void {
+  if (Array.isArray(body.input)) {
+    body.input = body.input.map((item) =>
+      isPlainObject(item) && item.type === "additional_tools" && Array.isArray(item.tools)
+        ? { ...item, tools: item.tools.map(normalizeAdditionalToolSchemas) }
+        : item
+    );
+  }
   if (!Array.isArray(body.tools)) return;
 
   const validToolNames = new Set<string>();
@@ -173,6 +269,9 @@ export function normalizeCodexTools(
             const subTool = st as Record<string, unknown>;
             const name = typeof subTool.name === "string" ? subTool.name.trim().slice(0, 128) : "";
             if (name) validToolNames.add(name);
+            if (isPlainObject(subTool.parameters)) {
+              subTool.parameters = normalizeCodexParameters(subTool.parameters);
+            }
           }
         }
       }
@@ -260,7 +359,7 @@ export function normalizeCodexTools(
     // (e.g. `^(?=.*@).+$`) with a 400 "regex lookaround is not supported" error.
     // Strip those before the schema reaches upstream (9router#1556).
     const sanitizedParameters = stripRedundantOneOfConstEnum(
-      stripUnsupportedRegexPatterns(parameters)
+      stripUnsupportedRegexPatterns(normalizeCodexParameters(parameters))
     );
 
     // Rewrite in-place to Responses format

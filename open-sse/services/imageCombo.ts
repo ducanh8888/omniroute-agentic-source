@@ -45,6 +45,7 @@ export interface ImageComboDispatchResult {
   data?: unknown;
   status?: number;
   error?: unknown;
+  submissionState?: "ambiguous" | "definitive-failure";
 }
 
 /**
@@ -158,7 +159,12 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
 
     // Terminal failures (400 bad model, 403 banned, etc.) — stop iterating
     // Non-terminal failures (429, 5xx) — try next target
-    if (status === 400 || status === 403 || status === 401) {
+    if (
+      result.submissionState === "ambiguous" ||
+      status === 400 ||
+      status === 403 ||
+      status === 401
+    ) {
       return { outcome: "terminal", provider, status, error, fallbackCount };
     }
 

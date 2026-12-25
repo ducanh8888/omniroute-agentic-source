@@ -81,6 +81,7 @@ export function sameAccountTransportRetryDelayMs(random: () => number = Math.ran
 }
 
 export function shouldRetrySameAccountTransport(options: {
+  provider?: string;
   status: unknown;
   errorText?: string | null;
   errorCode?: string | null;
@@ -91,6 +92,13 @@ export function shouldRetrySameAccountTransport(options: {
 }): boolean {
   if (options.hasForcedConnection) return false;
   if (options.hasEmittedOutput) return false;
+  if (
+    options.provider === "codex" &&
+    (Number(options.status) === 502 || Number(options.status) === 503) &&
+    options.errorCode === "server_is_overloaded"
+  ) {
+    return false;
+  }
   if (options.attempt >= SAME_ACCOUNT_TRANSPORT_RETRY_MAX) return false;
   return isRetryablePreOutputTransportError(
     options.status,

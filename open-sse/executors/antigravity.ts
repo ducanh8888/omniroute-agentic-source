@@ -418,6 +418,20 @@ function getAntigravitySafetySettings(safetySettings: unknown): unknown[] | unde
   });
 }
 
+const FORCED_TOOL_REJECTING_MODEL =
+  /(?:^|[/.])claude-(?:(?:opus|sonnet)-5[-.][56]|fable-5[-.][12]|mythos-5[-.]1)(?!\d)/i;
+
+function resolveAntigravityToolConfig(model: string, tools: unknown, incoming: unknown): unknown {
+  if (!Array.isArray(tools) || tools.length === 0) return incoming;
+  const config = asRecord(incoming);
+  const mode = asRecord(config?.functionCallingConfig)?.mode;
+  if (FORCED_TOOL_REJECTING_MODEL.test(model)) {
+    return mode === "NONE" ? config : undefined;
+  }
+  if (config && (!model.toLowerCase().includes("claude") || mode === "NONE")) return config;
+  return { functionCallingConfig: { mode: "VALIDATED" } };
+}
+
 function sanitizeAntigravityGeminiRequest(
   request: Record<string, unknown>
 ): Record<string, unknown> {
@@ -441,7 +455,7 @@ function sanitizeAntigravityGeminiRequest(
   const geminiTools = buildGeminiTools(request.tools);
   if (geminiTools) {
     clean.tools = geminiTools;
-    clean.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
+    if (asRecord(request.toolConfig)) clean.toolConfig = request.toolConfig;
   } else if (asRecord(request.toolConfig)) {
     clean.toolConfig = request.toolConfig;
   }
@@ -814,10 +828,9 @@ export class AntigravityExecutor extends BaseExecutor {
         typeof normalizedRequest?.sessionId === "string" ? normalizedRequest.sessionId : undefined
       ),
       ...(safetySettings !== undefined && { safetySettings }),
-      toolConfig:
-        Array.isArray(normalizedRequest?.tools) && normalizedRequest.tools.length > 0
-          ? { functionCallingConfig: { mode: "VALIDATED" } }
-          : normalizedRequest?.toolConfig,
+      toolConfig: resolveAntigravityToolConfig(
+        upstreamModel, normalizedRequest?.tools, normalizedRequest?.toolConfig
+      ),
     };
 
     // Note: sanitizeAntigravityGeminiRequest() applies a Claude-only field whitelist

@@ -509,6 +509,99 @@ test("v1 image edit POST defaults Codex results to b64_json when response_format
   assert.equal(body.data[0].url, undefined);
 });
 
+function codexEditSuccess(): Response {
+  const event = {
+    type: "response.output_item.done",
+    item: { type: "image_generation_call", status: "completed", result: "ZWRpdGVk" },
+  };
+  return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { status: 200 });
+}
+
+test("v1 Codex image edit rotates accounts after an upstream 401", async () => {
+  await seedConnection("codex", { apiKey: "expired-edit-key", priority: 1 });
+  await seedConnection("codex", { apiKey: "healthy-edit-key", priority: 2 });
+  const seen: string[] = [];
+  globalThis.fetch = async (_url, options: RequestInit = {}) => {
+    const authorization = new Headers(options.headers).get("authorization") ?? "";
+    seen.push(authorization);
+    return authorization === "Bearer expired-edit-key"
+      ? Response.json({ error: "unauthorized" }, { status: 401 })
+      : codexEditSuccess();
+  };
+  const response = await imageEditRoute.POST(
+    new Request("http://localhost/api/v1/images/edits", {
+      method: "POST",
+      body: createCodexEditForm("make the cup blue"),
+    })
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(seen, ["Bearer expired-edit-key", "Bearer healthy-edit-key"]);
+  assert.equal(((await response.json()) as ImageResponseBody).data[0].b64_json, "ZWRpdGVk");
+});
+
+test("v1 Codex image edit refreshes OAuth before dispatch", async () => {
+  const connection = await seedConnection("codex", {
+    authType: "oauth",
+    accessToken: "expired-edit-token",
+    refreshToken: "edit-refresh-token",
+    expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    providerSpecificData: { workspacePlanType: "plus", workspaceId: "ws-edit-refresh" },
+  });
+  const calls: string[] = [];
+  globalThis.fetch = async (url, options: RequestInit = {}) => {
+    calls.push(String(url));
+    if (String(url) === "https://auth.openai.com/oauth/token") {
+      assert.equal(
+        new URLSearchParams(String(options.body)).get("refresh_token"),
+        "edit-refresh-token"
+      );
+      return Response.json({
+        access_token: "fresh-edit-token",
+        refresh_token: "rotated-refresh-token",
+        expires_in: 3600,
+      });
+    }
+    assert.equal(new Headers(options.headers).get("authorization"), "Bearer fresh-edit-token");
+    return codexEditSuccess();
+  };
+  const response = await imageEditRoute.POST(
+    new Request("http://localhost/api/v1/images/edits", {
+      method: "POST",
+      body: createCodexEditForm("make the cup blue"),
+    })
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [
+    "https://auth.openai.com/oauth/token",
+    "https://chatgpt.com/backend-api/codex/responses",
+  ]);
+  const stored = await providersDb.getProviderConnectionById(connection.id);
+  assert.equal(stored?.accessToken, "fresh-edit-token");
+  assert.equal(stored?.refreshToken, "rotated-refresh-token");
+});
+
+test("v1 Codex edit fallback honors API key allowed connections", async () => {
+  const allowed = await seedConnection("codex", { apiKey: "allowed-edit-key", priority: 1 });
+  await seedConnection("codex", { apiKey: "forbidden-edit-key", priority: 2 });
+  const apiKey = await apiKeysDb.createApiKey("Codex edit allowlist", "codex-edit-allowlist", [], {
+    allowedConnections: [allowed.id],
+  });
+  const seen: string[] = [];
+  globalThis.fetch = async (_url, options: RequestInit = {}) => {
+    seen.push(new Headers(options.headers).get("authorization") ?? "");
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  };
+  const response = await imageEditRoute.POST(
+    new Request("http://localhost/api/v1/images/edits", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey.key}` },
+      body: createCodexEditForm("make the cup blue"),
+    })
+  );
+  assert.equal(response.status, 401);
+  assert.deepEqual(seen, ["Bearer allowed-edit-key"]);
+});
+
 test("v1 image edit POST rejects excessive or malformed Codex reference sets", async () => {
   await seedConnection("codex", { apiKey: "codex-oauth-token" });
   globalThis.fetch = async () => {

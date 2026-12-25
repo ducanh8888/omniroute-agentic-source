@@ -2727,8 +2727,8 @@ async function handleCodexImageGeneration({
     } catch (err) {
       const message = sanitizeErrorMessage(err);
       if (log) log.error("IMAGE", `${provider} fetch error: ${message}`);
-      // A client abort is not an account problem; anything else (connect
-      // reset, DNS) never reached image generation, so another account is safe.
+      // After submission, a transport failure may have produced an image.
+      // Do not replay it on another account.
       const aborted = Boolean(signal?.aborted);
       return {
         ok: false as const,
@@ -2740,7 +2740,7 @@ async function handleCodexImageGeneration({
           error: `Image provider error: ${message}`,
           requestBody: requestBodyForLog,
           path: logPath,
-          ...(aborted ? {} : { retryable: true }),
+          ...(aborted ? {} : { submissionState: "ambiguous" as const }),
         },
       };
     }
@@ -2751,8 +2751,7 @@ async function handleCodexImageGeneration({
       const safeErrorLog =
         typeof safeError === "string" ? safeError : JSON.stringify(safeError ?? {});
       if (log) log.error("IMAGE", `${provider} error ${response.status}: ${safeErrorLog}`);
-      // Usage limits and upstream 5xx are per-account or transient: no image
-      // was produced, so the request can move to another Codex account.
+      // Keep the account-specific signal, but do not replay ambiguous 5xx failures.
       const retryable =
         isCodexChatGptModelAccessError(response.status, errorText, model) ||
         response.status === 429 ||
@@ -2768,11 +2767,29 @@ async function handleCodexImageGeneration({
           requestBody: requestBodyForLog,
           path: logPath,
           ...(retryable ? { retryable: true } : {}),
+          ...(response.status >= 500 ? { submissionState: "ambiguous" as const } : {}),
         },
       };
     }
 
-    const rawSSE = await response.text();
+    let rawSSE: string;
+    try {
+      rawSSE = await response.text();
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: {
+          provider,
+          model,
+          status: 502,
+          startTime,
+          error: `Image provider response error: ${sanitizeErrorMessage(err)}`,
+          requestBody: requestBodyForLog,
+          path: logPath,
+          submissionState: "ambiguous" as const,
+        },
+      };
+    }
     const items = extractImageGenerationCalls(rawSSE);
     if (items.length === 0) {
       return {
@@ -2784,6 +2801,7 @@ async function handleCodexImageGeneration({
           startTime,
           error:
             "Codex completed without producing an image_generation_call — the model may have declined the tool",
+          submissionState: "ambiguous" as const,
           requestBody: requestBodyForLog,
           path: logPath,
         },
@@ -2798,15 +2816,35 @@ async function handleCodexImageGeneration({
   );
 
   const collected: Array<{ b64_json: string; revised_prompt?: string }> = [];
-  for (const imageResult of imageResults) {
-    if (!imageResult.ok) return saveImageErrorResult(imageResult.error);
+  const successfulSlots: number[] = [];
+  const failures: Array<{ index: number; status: number; submission_ambiguous: boolean }> = [];
+  for (const [index, imageResult] of imageResults.entries()) {
+    if (!imageResult.ok) {
+      failures.push({
+        index,
+        status: imageResult.error.status,
+        submission_ambiguous: imageResult.error.submissionState === "ambiguous",
+      });
+      continue;
+    }
     for (const item of imageResult.items) {
       collected.push({
         b64_json: item.b64,
         ...(item.revisedPrompt ? { revised_prompt: item.revisedPrompt } : {}),
       });
+      successfulSlots.push(index);
     }
   }
+  if (failures.length === imageResults.length) {
+    const failure =
+      imageResults.find((result) => !result.ok && result.error.submissionState === "ambiguous") ||
+      imageResults.find((result) => !result.ok && result.error.status !== 401) ||
+      imageResults[0];
+    if (!failure.ok) return saveImageErrorResult(failure.error);
+  }
+  const partialCompletion = failures.length
+    ? { requested_count: requestedCount, successful_slots: successfulSlots, failures }
+    : undefined;
 
   // OpenAI returns b64_json for the gpt-image-* family and reserves `url` for
   // fetchable HTTPS links, so clients that omit response_format (Codex CLI's
@@ -2825,9 +2863,13 @@ async function handleCodexImageGeneration({
     model,
     startTime,
     requestBody: requestBodyForLog,
-    responseBody: { images_count: data.length },
+    responseBody: {
+      images_count: data.length,
+      ...(partialCompletion ? { partial_completion: partialCompletion } : {}),
+    },
     images: data,
     path: logPath,
+    partialCompletion,
   });
 }
 
@@ -2886,6 +2928,7 @@ export function saveImageSuccessResult({
   created = null,
   images,
   path = "/v1/images/generations",
+  partialCompletion = undefined,
 }) {
   saveCallLog({
     method: "POST",
@@ -2903,6 +2946,7 @@ export function saveImageSuccessResult({
     data: {
       created: created || Math.floor(Date.now() / 1000),
       data: images,
+      ...(partialCompletion ? { partial_completion: partialCompletion } : {}),
     },
   };
 }
@@ -2922,6 +2966,7 @@ export function saveImageErrorResult({
   // status isn't a plain 401. Defaults to unset (existing 401-only behavior
   // for every other provider is unchanged).
   retryable = undefined,
+  submissionState = undefined,
 }: {
   provider: string;
   model: string;
@@ -2931,6 +2976,7 @@ export function saveImageErrorResult({
   requestBody?: unknown;
   path?: string;
   retryable?: boolean;
+  submissionState?: "ambiguous" | "definitive-failure";
 }) {
   saveCallLog({
     method: "POST",
@@ -2948,6 +2994,7 @@ export function saveImageErrorResult({
     status,
     error,
     ...(retryable !== undefined ? { retryable } : {}),
+    ...(submissionState !== undefined ? { submissionState } : {}),
   };
 }
 

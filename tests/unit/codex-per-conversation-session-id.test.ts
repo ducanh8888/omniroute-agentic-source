@@ -2,8 +2,8 @@
  * Codex session_id / prompt_cache_key must be per conversation, like the
  * official client (one UUID per conversation), not the account-wide workspace
  * id. When the caller sends no id of its own, it is derived from the first user
- * turn and salted with the workspace, so the header and the body key agree and
- * two accounts never share an id.
+ * turn and scoped to the account; the outbound session_id is populated only after
+ * transformation, so direct buildHeaders calls do not fabricate one.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -17,7 +17,7 @@ const { CodexExecutor } = await import("../../open-sse/executors/codex.ts");
 const { deriveCodexConversationId } =
   await import("../../open-sse/executors/codex/conversationId.ts");
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function creds(workspaceId: string) {
   return { accessToken: "at", providerSpecificData: { workspaceId } };
@@ -53,25 +53,25 @@ async function sessionIds(workspaceId: string, body: Record<string, unknown>) {
   return { header: headers["session_id"], key: transformed.prompt_cache_key };
 }
 
-test("no caller id: header and prompt_cache_key are the same per-conversation UUID, not the workspace", async () => {
+test("no caller id: direct buildHeaders defers session id until body transform", async () => {
   const { header, key } = await sessionIds("ws-acc-1", chatBody("Fix the parser bug"));
-  assert.match(String(header), UUID);
-  assert.equal(header, key);
-  assert.notEqual(header, "ws-acc-1");
+  assert.equal(header, undefined);
+  assert.match(String(key), UUID);
+  assert.notEqual(key, "ws-acc-1");
 });
 
 test("different conversations on one account get different ids; the same one stays stable", async () => {
   const a1 = await sessionIds("ws-acc-1", chatBody("task A"));
   const a2 = await sessionIds("ws-acc-1", chatBody("task A"));
   const b = await sessionIds("ws-acc-1", chatBody("task B"));
-  assert.equal(a1.header, a2.header);
-  assert.notEqual(a1.header, b.header);
+  assert.equal(a1.key, a2.key);
+  assert.notEqual(a1.key, b.key);
 });
 
 test("the same conversation on two accounts never shares an id", async () => {
   const x = await sessionIds("ws-acc-1", chatBody("task A"));
   const y = await sessionIds("ws-acc-2", chatBody("task A"));
-  assert.notEqual(x.header, y.header);
+  assert.notEqual(x.key, y.key);
 });
 
 test("a caller-supplied prompt_cache_key still wins", async () => {
@@ -96,7 +96,7 @@ test("Responses input: the system/developer item is skipped, the first user turn
     { input: [sys, { role: "user", content: [{ type: "input_text", text: "two" }] }] },
     "ws"
   );
-  assert.match(String(a), UUID);
+  assert.match(String(a), /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.notEqual(a, b);
 });
 
